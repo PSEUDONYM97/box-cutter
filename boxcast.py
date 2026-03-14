@@ -764,6 +764,68 @@ def cmd_download(args, auth, config):
     write_report(args.report, report_rows, append=not args.new_report)
 
 
+def cmd_details(args, auth, config):
+    """Fetch full details for every broadcast in date range, write to CSV."""
+    start, end = prompt_date_range(args)
+    session = auth.session()
+
+    log(f"\nFetching broadcasts from {start} to {end}...")
+    broadcasts = fetch_broadcasts(session, start, end)
+    total = len(broadcasts)
+    log(f"Found {total} broadcast(s)")
+
+    if not broadcasts:
+        return
+
+    # Fetch full detail for each broadcast
+    details = []
+    all_keys = []
+
+    for i, bc in enumerate(broadcasts, 1):
+        bid = bc["id"]
+        name = bc.get("name", bid)
+        log(f"  [{i}/{total}] {name}")
+
+        try:
+            auth.refresh_session(session)
+            detail = get_broadcast_detail(session, bid)
+            details.append(detail)
+
+            # Track all keys we've seen (order-preserving)
+            for k in detail:
+                if k not in all_keys:
+                    all_keys.append(k)
+        except Exception as e:
+            log(f"    FAILED to get details: {e}")
+            # Still include what we have from the list endpoint
+            details.append(bc)
+            for k in bc:
+                if k not in all_keys:
+                    all_keys.append(k)
+
+    # Build filename: Broadcast_Details_<start>_<end>_<timestamp>.csv
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_dir = Path(args.output) if args.output else SCRIPT_DIR
+    output_dir.mkdir(parents=True, exist_ok=True)
+    filename = f"Broadcast_Details_{start}_{end}_{timestamp}.csv"
+    report_path = output_dir / filename
+
+    with open(report_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(all_keys)
+        for detail in details:
+            row = []
+            for k in all_keys:
+                val = detail.get(k, "")
+                # Flatten dicts/lists to JSON strings for CSV readability
+                if isinstance(val, (dict, list)):
+                    val = json.dumps(val)
+                row.append(val)
+            writer.writerow(row)
+
+    log(f"\nDetails saved ({len(details)} broadcasts): {report_path.resolve()}")
+
+
 def cmd_delete(args, auth, config):
     """Delete broadcasts from BoxCast. Always shows the full list first."""
     start, end = prompt_date_range(args)
@@ -901,6 +963,14 @@ def main():
     p_dl.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
                        help=f"Max wait per recording in seconds (default: {DEFAULT_TIMEOUT})")
 
+    # -- details --
+    p_det = sub.add_parser("details",
+                           help="Fetch full details for every broadcast and export to CSV")
+    p_det.add_argument("--start", help="Start date YYYY-MM-DD")
+    p_det.add_argument("--end", help="End date YYYY-MM-DD")
+    p_det.add_argument("--output", default=None,
+                        help="Directory to save CSV (default: script directory)")
+
     # -- delete --
     p_del = sub.add_parser("delete",
                            help="Delete broadcasts from BoxCast (requires confirmation)")
@@ -951,6 +1021,8 @@ def main():
         cmd_list(args, auth, config)
     elif args.command == "download":
         cmd_download(args, auth, config)
+    elif args.command == "details":
+        cmd_details(args, auth, config)
     elif args.command == "delete":
         cmd_delete(args, auth, config)
 
