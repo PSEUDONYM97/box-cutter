@@ -20,6 +20,10 @@ pip install -r requirements.txt
 python boxcast.py setup
 python boxcast.py list --start 2020-01-01 --end 2020-12-31
 python boxcast.py download --start 2020-01-01 --end 2020-12-31 --output E:\BoxCast
+
+python3 boxcast.py list --start 2025-04-12 --end 2025-06-01
+python3 boxcast.py download --start 2020-04-12 --end 2020-05-01 --output /Volumes/SCC_4/BoxCast
+
 ```
 
 ## Key Features
