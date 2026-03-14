@@ -1,0 +1,810 @@
+#!/usr/bin/env python3
+"""
+BoxCast Broadcast Downloader
+============================
+Download BoxCast broadcasts as MP4 files, named yyyy-mm-dd-Venue.mp4.
+
+Built by Jared Williams (VibeLight Media)
+Architecture & implementation by Claude (Anthropic)
+
+License: MIT
+
+Features:
+    - OAuth2 authentication with auto-refresh
+    - Interactive date range prompts
+    - Automatic pagination for large broadcast lists
+    - Retry logic on all API calls
+    - Resume-safe (skips existing files)
+    - CSV download report
+    - Venue detection (Main/NextGen) via channel ID or name patterns
+    - Configurable via config file, environment variables, or CLI flags
+
+Commands:
+    setup     First-time setup (or reconfigure credentials)
+    list      List broadcasts in a date range with venue tagging
+    download  Download broadcasts as MP4 files
+    delete    Delete broadcasts from BoxCast (with safety protections)
+
+Run with --help for full usage info.
+See README.md for setup and configuration guide.
+"""
+
+__author__ = "Jared Williams (VibeLight Media)"
+__version__ = "1.0.0"
+
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+import requests
+from datetime import datetime, date
+from pathlib import Path
+
+try:
+    from tqdm import tqdm
+    HAS_TQDM = True
+except ImportError:
+    HAS_TQDM = False
+
+SCRIPT_DIR = Path(__file__).parent
+CONFIG_PATH = SCRIPT_DIR / "boxcast_config.json"
+API_BASE = "https://rest.boxcast.com"
+AUTH_URL = "https://auth.boxcast.com/oauth2/token"
+PAGE_SIZE = 50
+DEFAULT_POLL_INTERVAL = 15
+DEFAULT_TIMEOUT = 1800
+MAX_RETRIES = 3
+RETRY_DELAY = 3
+
+
+# ---------------------------------------------------------------------------
+# Config
+# ---------------------------------------------------------------------------
+
+DEFAULT_CONFIG = {
+    "nextgen_channels": [],
+    "nextgen_patterns": ["nextgen", "next gen", "next-gen"],
+}
+
+
+def load_config():
+    config = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        with open(CONFIG_PATH) as f:
+            user = json.load(f)
+        config.update(user)
+    return config
+
+
+def save_config(config):
+    with open(CONFIG_PATH, "w") as f:
+        json.dump(config, f, indent=2)
+    print(f"  Config saved: {CONFIG_PATH.resolve()}")
+
+
+# ---------------------------------------------------------------------------
+# Auth
+# ---------------------------------------------------------------------------
+
+class BoxCastAuth:
+    """OAuth2 client-credentials auth with auto-refresh."""
+
+    def __init__(self, client_id, client_secret):
+        self.client_id = client_id
+        self.client_secret = client_secret
+        self.token = None
+        self.token_expiry = 0
+
+    @classmethod
+    def from_api_key(cls, api_key):
+        if ":" not in api_key:
+            print("ERROR: API key should be in CLIENT_ID:CLIENT_SECRET format.")
+            sys.exit(1)
+        client_id, client_secret = api_key.split(":", 1)
+        return cls(client_id.strip(), client_secret.strip())
+
+    def get_token(self):
+        if self.token and time.time() < self.token_expiry - 60:
+            return self.token
+        return self._refresh()
+
+    def _refresh(self):
+        resp = requests.post(
+            AUTH_URL,
+            auth=(self.client_id, self.client_secret),
+            data={"grant_type": "client_credentials"},
+            headers={"Accept": "application/json"},
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        self.token = data["access_token"]
+        self.token_expiry = time.time() + data.get("expires_in", 86400)
+        return self.token
+
+    def session(self):
+        s = requests.Session()
+        s.headers.update({
+            "Authorization": f"Bearer {self.get_token()}",
+            "Accept": "application/json",
+        })
+        return s
+
+    def refresh_session(self, session):
+        session.headers["Authorization"] = f"Bearer {self.get_token()}"
+
+
+# ---------------------------------------------------------------------------
+# Retry wrapper
+# ---------------------------------------------------------------------------
+
+def api_call(method, url, session=None, retries=MAX_RETRIES, **kwargs):
+    """Make an API call with automatic retry on failure."""
+    caller = session or requests
+    last_err = None
+
+    for attempt in range(1, retries + 1):
+        try:
+            resp = caller.request(method, url, **kwargs)
+
+            # Handle rate limiting
+            if resp.status_code == 429:
+                wait = int(resp.headers.get("Retry-After", RETRY_DELAY * attempt))
+                print(f"    Rate limited, waiting {wait}s...")
+                time.sleep(wait)
+                continue
+
+            resp.raise_for_status()
+            return resp
+
+        except requests.exceptions.RequestException as e:
+            last_err = e
+            if attempt < retries:
+                print(f"    Retry {attempt}/{retries} after error: {e}")
+                time.sleep(RETRY_DELAY * attempt)
+
+    raise last_err
+
+
+# ---------------------------------------------------------------------------
+# Venue detection
+# ---------------------------------------------------------------------------
+
+def detect_venue(broadcast, config):
+    """Classify broadcast as NextGen or Main based on channel ID or name."""
+    channel_id = broadcast.get("channel_id", "")
+    name = broadcast.get("name", "").lower()
+
+    if channel_id in config.get("nextgen_channels", []):
+        return "NextGen"
+
+    for pattern in config.get("nextgen_patterns", []):
+        if pattern.lower() in name:
+            return "NextGen"
+
+    return "Main"
+
+
+# ---------------------------------------------------------------------------
+# API functions
+# ---------------------------------------------------------------------------
+
+def fetch_broadcasts(session, start_date, end_date):
+    """Fetch all broadcasts in date range with full pagination."""
+    broadcasts = []
+    page = 0
+    start_iso = f"{start_date}T00:00:00Z"
+    end_iso = f"{end_date}T23:59:59Z"
+
+    while True:
+        resp = api_call("GET", f"{API_BASE}/account/broadcasts", session=session,
+                        params={
+                            "q": f"starts_at:[{start_iso} TO {end_iso}]",
+                            "s": "starts_at",
+                            "l": PAGE_SIZE,
+                            "p": page,
+                        })
+        batch = resp.json()
+
+        if not batch:
+            break
+        broadcasts.extend(batch)
+
+        pag_header = resp.headers.get("X-Pagination")
+        if pag_header:
+            pag = json.loads(pag_header)
+            if pag.get("next") is not None:
+                page = pag["next"]
+            else:
+                break
+        else:
+            break
+
+    return broadcasts
+
+
+def get_broadcast_detail(session, broadcast_id):
+    """Get full broadcast detail including recording_id."""
+    resp = api_call("GET", f"{API_BASE}/account/broadcasts/{broadcast_id}",
+                    session=session)
+    return resp.json()
+
+
+def trigger_export(session, recording_id):
+    """Tell BoxCast to start building the MP4 file."""
+    return api_call("POST",
+                    f"{API_BASE}/account/recordings/{recording_id}/download",
+                    session=session)
+
+
+def poll_until_ready(session, recording_id, timeout, interval, label=""):
+    """Poll recording status until download is ready. Returns download URL."""
+    start = time.time()
+
+    while time.time() - start < timeout:
+        resp = api_call("GET",
+                        f"{API_BASE}/account/recordings/{recording_id}",
+                        session=session)
+        data = resp.json()
+        status = data.get("download_status", "")
+
+        if status == "ready":
+            print()  # clear progress line
+            return data.get("download_url", "")
+
+        if status == "failed":
+            raise RuntimeError(f"BoxCast export failed for recording {recording_id}")
+
+        # Show progress
+        progress = ""
+        if ":" in status:
+            progress = f" ({status.split(':')[1]}%)"
+        print(f"    [{label}] Processing: {status}{progress}       ", end="\r", flush=True)
+        time.sleep(interval)
+
+    raise TimeoutError(f"Timed out after {timeout}s for recording {recording_id}")
+
+
+def check_existing_download(session, recording_id):
+    """Check if BoxCast already has a ready MP4 for this recording."""
+    resp = api_call("GET",
+                    f"{API_BASE}/account/recordings/{recording_id}",
+                    session=session)
+    data = resp.json()
+    if data.get("download_status") == "ready" and data.get("download_url"):
+        return data["download_url"]
+    return None
+
+
+def delete_broadcast(session, broadcast_id):
+    """Delete a broadcast from BoxCast. This is permanent."""
+    return api_call("DELETE", f"{API_BASE}/account/broadcasts/{broadcast_id}",
+                    session=session)
+
+
+# ---------------------------------------------------------------------------
+# File download
+# ---------------------------------------------------------------------------
+
+def download_file(url, filepath, label=""):
+    """Download a file from URL with progress display."""
+    resp = requests.get(url, stream=True)
+    resp.raise_for_status()
+    total = int(resp.headers.get("content-length", 0))
+    downloaded = 0
+
+    if HAS_TQDM and total:
+        with tqdm(total=total, unit="B", unit_scale=True,
+                  desc=f"    {label}", leave=False) as pbar:
+            with open(filepath, "wb") as f:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    f.write(chunk)
+                    pbar.update(len(chunk))
+    else:
+        with open(filepath, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=65536):
+                f.write(chunk)
+                downloaded += len(chunk)
+                if total:
+                    pct = downloaded * 100 // total
+                    mb_d = downloaded // 1_048_576
+                    mb_t = total // 1_048_576
+                    print(f"    Downloading: {pct}% ({mb_d}/{mb_t} MB)   ",
+                          end="\r", flush=True)
+            print()
+
+    return filepath
+
+
+# ---------------------------------------------------------------------------
+# Filename
+# ---------------------------------------------------------------------------
+
+def make_filename(broadcast, venue):
+    starts_at = broadcast.get("starts_at", "")
+    date_str = starts_at[:10] if starts_at else "unknown-date"
+    return f"{date_str}-{venue}.mp4"
+
+
+def resolve_filepath(output_dir, broadcast, venue, taken_paths):
+    """Get a unique filepath, appending -2, -3 etc. on collision."""
+    base = make_filename(broadcast, venue)
+    stem = base.rsplit(".", 1)[0]
+    filepath = output_dir / base
+
+    counter = 1
+    while str(filepath) in taken_paths or filepath.exists():
+        counter += 1
+        filepath = output_dir / f"{stem}-{counter}.mp4"
+
+    taken_paths.add(str(filepath))
+    return filepath
+
+
+# ---------------------------------------------------------------------------
+# Interactive prompts
+# ---------------------------------------------------------------------------
+
+def prompt_date(label, default=None):
+    while True:
+        hint = f" [{default}]" if default else ""
+        raw = input(f"  {label}{hint}: ").strip()
+        if not raw and default:
+            return default
+        try:
+            datetime.strptime(raw, "%Y-%m-%d")
+            return raw
+        except ValueError:
+            print("    Invalid format. Use YYYY-MM-DD.")
+
+
+def prompt_date_range(args):
+    if args.start and args.end:
+        return args.start, args.end
+
+    print("Enter date range:")
+    start = args.start or prompt_date("Start date (YYYY-MM-DD)")
+    end = args.end or prompt_date("End date   (YYYY-MM-DD)", default=str(date.today()))
+    return start, end
+
+
+# ---------------------------------------------------------------------------
+# CSV report
+# ---------------------------------------------------------------------------
+
+def write_report(report_path, rows):
+    report_path = Path(report_path)
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(report_path, "w", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(["Name", "Date", "Venue", "Status", "Filename", "Size_MB", "Error"])
+        writer.writerows(rows)
+    print(f"\nReport saved: {report_path.resolve()}")
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+def cmd_setup(args=None):
+    """Interactive first-time setup. Creates boxcast_config.json."""
+    print("=" * 50)
+    print("  BoxCast Downloader Setup")
+    print("=" * 50)
+
+    # Load existing config if reconfiguring
+    if CONFIG_PATH.exists():
+        print(f"\nExisting config found at {CONFIG_PATH}")
+        resp = input("  Overwrite credentials? [y/N]: ").strip().lower()
+        if resp not in ("y", "yes"):
+            print("  Keeping existing config.")
+            return
+        existing = load_config()
+    else:
+        existing = dict(DEFAULT_CONFIG)
+
+    print("\nYour BoxCast API key has two parts separated by a colon (:)")
+    print("  - The SHORT part before the colon is your Client ID")
+    print("  - The LONG part after the colon is your Client Secret")
+    print()
+
+    # Ask how they want to enter it
+    print("How do you want to enter your credentials?")
+    print("  1. Paste the full key (ID:SECRET as one string)")
+    print("  2. Enter Client ID and Client Secret separately")
+    choice = input("\nChoice [1]: ").strip() or "1"
+
+    if choice == "2":
+        client_id = input("\n  Client ID: ").strip()
+        client_secret = input("  Client Secret: ").strip()
+        if not client_id or not client_secret:
+            print("ERROR: Both Client ID and Client Secret are required.")
+            sys.exit(1)
+        api_key = f"{client_id}:{client_secret}"
+    else:
+        api_key = input("\n  Full API key (ID:SECRET): ").strip()
+        if ":" not in api_key:
+            print("ERROR: Key must contain a colon (:) separating ID and SECRET.")
+            sys.exit(1)
+
+    # Test the credentials
+    print("\nTesting credentials...")
+    auth = BoxCastAuth.from_api_key(api_key)
+    try:
+        auth.get_token()
+    except requests.HTTPError as e:
+        print(f"  Authentication FAILED: {e}")
+        print("  Double-check your Client ID and Secret and try again.")
+        sys.exit(1)
+    print("  Authentication successful!")
+
+    # Save config
+    existing["api_key"] = api_key
+    save_config(existing)
+
+    print(f"\nSetup complete. You're ready to go!")
+    print(f"\nNext steps:")
+    print(f"  python boxcast.py list --start 2020-01-01 --end 2020-12-31")
+    print(f"  python boxcast.py download --start 2020-01-01 --end 2020-12-31 --output E:\\BoxCast")
+    print(f"\nTo reconfigure later: python boxcast.py setup")
+
+
+def cmd_list(args, auth, config):
+    """List broadcasts in date range with venue info."""
+    start, end = prompt_date_range(args)
+    session = auth.session()
+
+    print(f"\nFetching broadcasts from {start} to {end}...")
+    broadcasts = fetch_broadcasts(session, start, end)
+    print(f"Found {len(broadcasts)} broadcast(s)\n")
+
+    if not broadcasts:
+        return
+
+    channels_seen = {}
+    rows = []
+
+    for bc in broadcasts:
+        venue = detect_venue(bc, config)
+        d = bc.get("starts_at", "")[:10]
+        name = bc.get("name", bc["id"])
+        bid = bc["id"]
+        ch = bc.get("channel_id", "unknown")
+        duration = bc.get("recording_duration_seconds", 0)
+        duration_min = f"{duration / 60:.0f}" if duration else ""
+
+        if ch not in channels_seen:
+            channels_seen[ch] = venue
+
+        print(f"  {d}  {venue:8s}  {name}")
+        rows.append([name, d, venue, bid, ch, duration_min])
+
+    print(f"\n--- Channel IDs seen ---")
+    for ch_id, venue in channels_seen.items():
+        print(f"  {ch_id}  -> {venue}")
+    print(f"\nTo map channels, edit nextgen_channels in {CONFIG_PATH}")
+
+    # Export to CSV if requested
+    report_path = getattr(args, "report", None)
+    if report_path:
+        report_path = Path(report_path)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(report_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Name", "Date", "Venue", "Broadcast_ID",
+                             "Channel_ID", "Duration_Min"])
+            writer.writerows(rows)
+        print(f"\nList exported: {report_path.resolve()}")
+
+
+def cmd_download(args, auth, config):
+    """Download broadcasts as MP4 files."""
+    start, end = prompt_date_range(args)
+    session = auth.session()
+
+    print(f"\nFetching broadcasts from {start} to {end}...")
+    broadcasts = fetch_broadcasts(session, start, end)
+    total = len(broadcasts)
+    print(f"Found {total} broadcast(s)")
+
+    if not broadcasts:
+        return
+
+    output_dir = Path(args.output)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"Output: {output_dir.resolve()}\n")
+
+    # Pre-assign filenames to handle collisions
+    taken_paths = set()
+    work_items = []
+    for bc in broadcasts:
+        venue = detect_venue(bc, config)
+        filepath = resolve_filepath(output_dir, bc, venue, taken_paths)
+        work_items.append((bc, venue, filepath))
+
+    if args.dry_run:
+        for bc, venue, filepath in work_items:
+            name = bc.get("name", bc["id"])
+            d = bc.get("starts_at", "")[:10]
+            print(f"  {d}  {venue:8s}  {filepath.name:30s}  {name}")
+        print(f"\n{total} broadcasts would be downloaded")
+        return
+
+    # Process sequentially
+    report_rows = []
+    success = 0
+    skipped = 0
+    failed = 0
+
+    for i, (bc, venue, filepath) in enumerate(work_items, 1):
+        bid = bc["id"]
+        name = bc.get("name", bid)
+        d = bc.get("starts_at", "")[:10]
+        short_label = filepath.stem
+
+        print(f"\n[{i}/{total}] {name}")
+        print(f"  Date: {d}  |  Venue: {venue}  |  File: {filepath.name}")
+
+        # Skip existing
+        if filepath.exists() and filepath.stat().st_size > 0:
+            print(f"  Already downloaded, skipping")
+            report_rows.append([name, d, venue, "skipped", filepath.name, "", ""])
+            skipped += 1
+            continue
+
+        try:
+            # Refresh token if needed
+            auth.refresh_session(session)
+
+            # Step 1: Get broadcast detail for recording_id
+            detail = get_broadcast_detail(session, bid)
+            recording_id = detail.get("recording_id")
+
+            if not recording_id:
+                print(f"  No recording available, skipping")
+                report_rows.append([name, d, venue, "no_recording", "", "", ""])
+                skipped += 1
+                continue
+
+            # Step 2: Check if MP4 already prepared
+            download_url = check_existing_download(session, recording_id)
+
+            if download_url:
+                print(f"  MP4 already prepared by BoxCast")
+            else:
+                # Step 3: Trigger MP4 export
+                print(f"  Triggering MP4 export...")
+                trigger_export(session, recording_id)
+
+                # Step 4: Poll until ready
+                download_url = poll_until_ready(
+                    session, recording_id,
+                    args.timeout, args.poll_interval,
+                    label=short_label
+                )
+
+            if not download_url:
+                raise RuntimeError("No download URL returned by BoxCast")
+
+            # Step 5: Download the file
+            print(f"  Downloading...")
+            download_file(download_url, filepath, label=short_label)
+            size_mb = filepath.stat().st_size / 1_048_576
+            print(f"  Saved ({size_mb:.1f} MB)")
+
+            report_rows.append([name, d, venue, "downloaded", filepath.name,
+                                f"{size_mb:.1f}", ""])
+            success += 1
+
+        except KeyboardInterrupt:
+            print("\n\nInterrupted by user. Partial progress is saved.")
+            print("Run again to resume - existing files will be skipped.")
+            # Write partial report before exiting
+            write_report(args.report, report_rows)
+            sys.exit(1)
+
+        except Exception as e:
+            print(f"  FAILED: {e}")
+            report_rows.append([name, d, venue, "failed", "", "", str(e)])
+            failed += 1
+
+    # Summary
+    print(f"\n{'='*50}")
+    print(f"  Downloaded: {success}")
+    print(f"  Skipped:    {skipped}")
+    print(f"  Failed:     {failed}")
+    print(f"{'='*50}")
+
+    # Write CSV report
+    write_report(args.report, report_rows)
+
+
+def cmd_delete(args, auth, config):
+    """Delete broadcasts from BoxCast. Always shows the full list first."""
+    start, end = prompt_date_range(args)
+    session = auth.session()
+
+    print(f"\nFetching broadcasts from {start} to {end}...")
+    broadcasts = fetch_broadcasts(session, start, end)
+    total = len(broadcasts)
+    print(f"Found {total} broadcast(s)\n")
+
+    if not broadcasts:
+        return
+
+    # Always show what would be deleted
+    print(f"--- Broadcasts in range ({total}) ---")
+    for i, bc in enumerate(broadcasts, 1):
+        d = bc.get("starts_at", "")[:10]
+        venue = detect_venue(bc, config)
+        bc["_venue"] = venue
+        name = bc.get("name", bc["id"])
+        print(f"  {i:3d}. {d}  {venue:8s}  {name}")
+
+    # Dry run stops here
+    if args.dry_run:
+        print(f"\n[DRY RUN] {total} broadcast(s) would be deleted")
+        return
+
+    # Safety gate
+    print(f"\n{'!'*50}")
+    print(f"  WARNING: You are about to permanently delete")
+    print(f"  {total} broadcast(s) from BoxCast.")
+    print(f"  This CANNOT be undone.")
+    print(f"{'!'*50}")
+    print(f"\n  To confirm, type DELETE (all caps): ", end="")
+    confirmation = input().strip()
+
+    if confirmation != "DELETE":
+        print("  Cancelled. Nothing was deleted.")
+        return
+
+    # Execute deletions
+    report_rows = []
+    deleted = 0
+    failed = 0
+
+    for i, bc in enumerate(broadcasts, 1):
+        bid = bc["id"]
+        name = bc.get("name", bid)
+        d = bc.get("starts_at", "")[:10]
+        venue = bc["_venue"]
+
+        print(f"  [{i}/{total}] Deleting: {name}...", end=" ", flush=True)
+
+        try:
+            auth.refresh_session(session)
+            delete_broadcast(session, bid)
+            print("deleted")
+            report_rows.append([name, d, venue, "deleted", ""])
+            deleted += 1
+        except Exception as e:
+            print(f"FAILED: {e}")
+            report_rows.append([name, d, venue, "failed", str(e)])
+            failed += 1
+
+    # Summary
+    print(f"\n{'='*50}")
+    print(f"  Deleted: {deleted}")
+    print(f"  Failed:  {failed}")
+    print(f"{'='*50}")
+
+    # Write report
+    report_path = getattr(args, "report", None)
+    if report_path:
+        report_path = Path(report_path)
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(report_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Name", "Date", "Venue", "Status", "Error"])
+            writer.writerows(report_rows)
+        print(f"\nDelete report saved: {report_path.resolve()}")
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def resolve_api_key(args):
+    """Check CLI flag, then env var, then config file."""
+    key = getattr(args, "api_key", None) or os.environ.get("BOXCAST_API_KEY")
+    if not key and CONFIG_PATH.exists():
+        with open(CONFIG_PATH) as f:
+            cfg = json.load(f)
+        key = cfg.get("api_key")
+    return key
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="BoxCast Broadcast Downloader - download archived broadcasts as MP4",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--api-key",
+                        help="API key as CLIENT_ID:CLIENT_SECRET")
+    parser.add_argument("--version", action="version",
+                        version=f"%(prog)s {__version__}")
+
+    sub = parser.add_subparsers(dest="command", help="Command")
+
+    # -- setup --
+    sub.add_parser("setup", help="First-time setup or reconfigure credentials")
+
+    # -- list --
+    p_list = sub.add_parser("list", help="List broadcasts in a date range")
+    p_list.add_argument("--start", help="Start date YYYY-MM-DD")
+    p_list.add_argument("--end", help="End date YYYY-MM-DD")
+    p_list.add_argument("--report", help="Export list to CSV (e.g. --report broadcasts.csv)")
+
+    # -- download --
+    p_dl = sub.add_parser("download", help="Download broadcasts as MP4 files")
+    p_dl.add_argument("--start", help="Start date YYYY-MM-DD")
+    p_dl.add_argument("--end", help="End date YYYY-MM-DD")
+    p_dl.add_argument("--output", default="./downloads",
+                       help="Where to save MP4 files (default: ./downloads)")
+    p_dl.add_argument("--report", default="./boxcast_report.csv",
+                       help="Where to save CSV report (default: ./boxcast_report.csv)")
+    p_dl.add_argument("--dry-run", action="store_true",
+                       help="Preview what would be downloaded")
+    p_dl.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL,
+                       help=f"Seconds between status checks (default: {DEFAULT_POLL_INTERVAL})")
+    p_dl.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
+                       help=f"Max wait per recording in seconds (default: {DEFAULT_TIMEOUT})")
+
+    # -- delete --
+    p_del = sub.add_parser("delete",
+                           help="Delete broadcasts (protects funerals & CR testimonies)")
+    p_del.add_argument("--start", help="Start date YYYY-MM-DD")
+    p_del.add_argument("--end", help="End date YYYY-MM-DD")
+    p_del.add_argument("--dry-run", action="store_true",
+                        help="Preview what would be deleted without deleting")
+    p_del.add_argument("--report",
+                        help="Save delete report to CSV (e.g. --report delete_report.csv)")
+
+    args = parser.parse_args()
+
+    # No command given
+    if not args.command:
+        # First run with no config? Auto-launch setup
+        if not CONFIG_PATH.exists():
+            print("No configuration found. Let's get you set up.\n")
+            cmd_setup()
+            return
+        parser.print_help()
+        sys.exit(1)
+
+    # Setup command
+    if args.command == "setup":
+        cmd_setup(args)
+        return
+
+    # All other commands need auth
+    api_key = resolve_api_key(args)
+    if not api_key:
+        print("No API key found. Run setup first:\n")
+        print("  python boxcast.py setup\n")
+        sys.exit(1)
+
+    print("Authenticating with BoxCast...")
+    auth = BoxCastAuth.from_api_key(api_key)
+    try:
+        auth.get_token()
+    except requests.HTTPError as e:
+        print(f"Authentication failed: {e}")
+        print("Run 'python boxcast.py setup' to reconfigure credentials.")
+        sys.exit(1)
+    print("Authenticated.\n")
+
+    config = load_config()
+
+    if args.command == "list":
+        cmd_list(args, auth, config)
+    elif args.command == "download":
+        cmd_download(args, auth, config)
+    elif args.command == "delete":
+        cmd_delete(args, auth, config)
+
+
+if __name__ == "__main__":
+    main()

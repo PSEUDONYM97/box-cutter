@@ -1,0 +1,5 @@
+{
+  "api_key": "YOUR_CLIENT_ID:YOUR_CLIENT_SECRET",
+  "nextgen_channels": [],
+  "nextgen_patterns": ["nextgen", "next gen", "next-gen"]
+}

@@ -1,0 +1,14 @@
+# Credentials - NEVER commit the real config
+boxcast_config.json
+
+# Downloads
+downloads/
+
+# Reports
+*.csv
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
