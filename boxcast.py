@@ -557,89 +557,182 @@ def cmd_download(args, auth, config):
         log(f"\n{total} broadcasts would be downloaded")
         return
 
-    # Process sequentially
     report_rows = []
     success = 0
     skipped = 0
     failed = 0
 
+    # =================================================================
+    # Phase 1: Get recording IDs and trigger all exports up front
+    # =================================================================
+    # Instead of trigger-wait-download one at a time (5-10 min each),
+    # we trigger ALL exports first so BoxCast processes them in parallel,
+    # then poll them all and download each as it becomes ready.
+    # =================================================================
+
+    pending = []  # items waiting for export to finish
+    ready = []    # items with download_url ready
+
+    log("Phase 1: Getting recording IDs and triggering exports...\n")
+
     for i, (bc, venue, filepath) in enumerate(work_items, 1):
         bid = bc["id"]
         name = bc.get("name", bid)
         d = bc.get("starts_at", "")[:10]
-        short_label = filepath.stem
 
-        log(f"\n[{i}/{total}] {name}")
-        log(f"  Date: {d}  |  Venue: {venue}  |  File: {filepath.name}")
+        log(f"  [{i}/{total}] {name}")
 
-        # Skip existing
+        # Skip existing files
         if filepath.exists() and filepath.stat().st_size > 0:
-            log(f"  Already downloaded, skipping")
+            log(f"    Already downloaded, skipping")
             report_rows.append([name, d, venue, "skipped", filepath.name, "", ""])
             skipped += 1
             continue
 
         try:
-            # Refresh token if needed
             auth.refresh_session(session)
 
-            # Step 1: Get broadcast detail for recording_id
+            # Get recording_id
             detail = get_broadcast_detail(session, bid)
             recording_id = detail.get("recording_id")
 
             if not recording_id:
-                log(f"  No recording available, skipping")
+                log(f"    No recording available, skipping")
                 report_rows.append([name, d, venue, "no_recording", "", "", ""])
                 skipped += 1
                 continue
 
-            # Step 2: Check if MP4 already prepared
+            # Check if already ready
             download_url = check_existing_download(session, recording_id)
 
             if download_url:
-                log(f"  MP4 already prepared by BoxCast")
+                log(f"    MP4 already prepared")
+                ready.append((bc, venue, filepath, name, d, recording_id, download_url))
             else:
-                # Step 3: Trigger MP4 export
-                log(f"  Triggering MP4 export...")
+                # Trigger export
+                log(f"    Export triggered")
                 trigger_export(session, recording_id)
+                pending.append((bc, venue, filepath, name, d, recording_id))
 
-                # Step 4: Poll until ready
-                download_url = poll_until_ready(
-                    session, recording_id,
-                    args.timeout, args.poll_interval,
-                    label=short_label
-                )
+        except KeyboardInterrupt:
+            log("\n\nInterrupted during export phase.")
+            write_report(args.report, report_rows)
+            sys.exit(1)
+        except Exception as e:
+            log(f"    FAILED: {e}")
+            report_rows.append([name, d, venue, "failed", "", "", str(e)])
+            failed += 1
 
-            if not download_url:
-                raise RuntimeError("No download URL returned by BoxCast")
+    exports_triggered = len(pending)
+    already_ready = len(ready)
+    log(f"\nPhase 1 complete: {exports_triggered} exports triggered, "
+        f"{already_ready} already ready, {skipped} skipped")
 
-            # Step 5: Download the file
-            log(f"  Downloading...")
-            download_file(download_url, filepath, label=short_label)
+    # =================================================================
+    # Phase 2: Download anything already ready
+    # =================================================================
+
+    if ready:
+        log(f"\nPhase 2: Downloading {len(ready)} already-prepared files...\n")
+
+    for bc, venue, filepath, name, d, recording_id, download_url in ready:
+        try:
+            log(f"  {name} -> {filepath.name}")
+            download_file(download_url, filepath, label=filepath.stem)
             size_mb = filepath.stat().st_size / 1_048_576
-            log(f"  Saved ({size_mb:.1f} MB)")
-
+            log(f"    Saved ({size_mb:.1f} MB)")
             report_rows.append([name, d, venue, "downloaded", filepath.name,
                                 f"{size_mb:.1f}", ""])
             success += 1
-
         except KeyboardInterrupt:
-            log("\n\nInterrupted by user. Partial progress is saved.")
-            log("Run again to resume - existing files will be skipped.")
-            # Write partial report before exiting
+            log("\n\nInterrupted. Run again to resume.")
             write_report(args.report, report_rows)
             sys.exit(1)
-
         except Exception as e:
-            log(f"  FAILED: {e}")
+            log(f"    FAILED: {e}")
             report_rows.append([name, d, venue, "failed", "", "", str(e)])
             failed += 1
+
+    # =================================================================
+    # Phase 3: Poll all pending exports, download each as it becomes ready
+    # =================================================================
+
+    if pending:
+        log(f"\nPhase 3: Waiting for {len(pending)} exports to finish...\n")
+
+    start_time = time.time()
+
+    while pending and (time.time() - start_time) < args.timeout:
+        still_pending = []
+
+        for bc, venue, filepath, name, d, recording_id in pending:
+            try:
+                auth.refresh_session(session)
+                resp = api_call("GET",
+                                f"{API_BASE}/account/recordings/{recording_id}",
+                                session=session)
+                data = resp.json()
+                status = data.get("download_status", "")
+
+                if status == "ready":
+                    download_url = data.get("download_url", "")
+                    if download_url:
+                        log(f"  READY: {name} -> {filepath.name}")
+                        download_file(download_url, filepath, label=filepath.stem)
+                        size_mb = filepath.stat().st_size / 1_048_576
+                        log(f"    Saved ({size_mb:.1f} MB)")
+                        report_rows.append([name, d, venue, "downloaded",
+                                            filepath.name, f"{size_mb:.1f}", ""])
+                        success += 1
+                    else:
+                        log(f"  READY but no URL: {name}")
+                        report_rows.append([name, d, venue, "failed", "", "",
+                                            "No download URL"])
+                        failed += 1
+
+                elif status == "failed":
+                    log(f"  EXPORT FAILED: {name}")
+                    report_rows.append([name, d, venue, "failed", "", "",
+                                        "BoxCast export failed"])
+                    failed += 1
+
+                else:
+                    # Still processing
+                    still_pending.append((bc, venue, filepath, name, d, recording_id))
+
+            except KeyboardInterrupt:
+                log("\n\nInterrupted. Run again to resume.")
+                write_report(args.report, report_rows)
+                sys.exit(1)
+            except Exception as e:
+                log(f"  ERROR polling {name}: {e}")
+                report_rows.append([name, d, venue, "failed", "", "", str(e)])
+                failed += 1
+
+        pending = still_pending
+
+        if pending:
+            # Show status
+            elapsed = int(time.time() - start_time)
+            log(f"  ... {len(pending)} still processing "
+                f"({success} downloaded, {elapsed}s elapsed)")
+            time.sleep(args.poll_interval)
+
+    # Handle timeouts
+    for bc, venue, filepath, name, d, recording_id in pending:
+        log(f"  TIMED OUT: {name}")
+        report_rows.append([name, d, venue, "failed", "", "",
+                            f"Timed out after {args.timeout}s"])
+        failed += 1
 
     # Summary
     log(f"\n{'='*50}")
     log(f"  Downloaded: {success}")
     log(f"  Skipped:    {skipped}")
     log(f"  Failed:     {failed}")
+    elapsed_total = int(time.time() - start_time)
+    if elapsed_total > 60:
+        log(f"  Time:       {elapsed_total // 60}m {elapsed_total % 60}s")
     log(f"{'='*50}")
 
     # Write CSV report
