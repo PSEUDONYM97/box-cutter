@@ -35,6 +35,7 @@ __version__ = "1.0.0"
 import argparse
 import csv
 import json
+import logging
 import os
 import sys
 import time
@@ -50,6 +51,7 @@ except ImportError:
 
 SCRIPT_DIR = Path(__file__).parent
 CONFIG_PATH = SCRIPT_DIR / "boxcast_config.json"
+LOG_PATH = SCRIPT_DIR / "boxcast.log"
 API_BASE = "https://rest.boxcast.com"
 AUTH_URL = "https://auth.boxcast.com/oauth2/token"
 PAGE_SIZE = 50
@@ -57,6 +59,30 @@ DEFAULT_POLL_INTERVAL = 15
 DEFAULT_TIMEOUT = 1800
 MAX_RETRIES = 3
 RETRY_DELAY = 3
+
+
+# ---------------------------------------------------------------------------
+# Logging - prints to console AND appends to boxcast.log
+# ---------------------------------------------------------------------------
+
+logger = logging.getLogger("boxcast")
+
+
+def setup_logging():
+    """Configure logging to both console and file."""
+    logger.setLevel(logging.INFO)
+
+    # File handler - always appends, includes timestamps
+    fh = logging.FileHandler(LOG_PATH, encoding="utf-8")
+    fh.setFormatter(logging.Formatter("%(asctime)s | %(message)s",
+                                      datefmt="%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(fh)
+
+
+def log(msg):
+    """Print to console and write to log file."""
+    print(msg)
+    logger.info(msg)
 
 
 # ---------------------------------------------------------------------------
@@ -81,7 +107,7 @@ def load_config():
 def save_config(config):
     with open(CONFIG_PATH, "w") as f:
         json.dump(config, f, indent=2)
-    print(f"  Config saved: {CONFIG_PATH.resolve()}")
+    log(f"  Config saved: {CONFIG_PATH.resolve()}")
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +177,7 @@ def api_call(method, url, session=None, retries=MAX_RETRIES, **kwargs):
             # Handle rate limiting
             if resp.status_code == 429:
                 wait = int(resp.headers.get("Retry-After", RETRY_DELAY * attempt))
-                print(f"    Rate limited, waiting {wait}s...")
+                log(f"    Rate limited, waiting {wait}s...")
                 time.sleep(wait)
                 continue
 
@@ -161,7 +187,7 @@ def api_call(method, url, session=None, retries=MAX_RETRIES, **kwargs):
         except requests.exceptions.RequestException as e:
             last_err = e
             if attempt < retries:
-                print(f"    Retry {attempt}/{retries} after error: {e}")
+                log(f"    Retry {attempt}/{retries} after error: {e}")
                 time.sleep(RETRY_DELAY * attempt)
 
     raise last_err
@@ -380,7 +406,7 @@ def write_report(report_path, rows):
         writer = csv.writer(f)
         writer.writerow(["Name", "Date", "Venue", "Status", "Filename", "Size_MB", "Error"])
         writer.writerows(rows)
-    print(f"\nReport saved: {report_path.resolve()}")
+    log(f"\nReport saved: {report_path.resolve()}")
 
 
 # ---------------------------------------------------------------------------
@@ -389,9 +415,9 @@ def write_report(report_path, rows):
 
 def cmd_setup(args=None):
     """Interactive first-time setup. Creates boxcast_config.json."""
-    print("=" * 50)
-    print("  BoxCast Downloader Setup")
-    print("=" * 50)
+    log("=" * 50)
+    log("  BoxCast Downloader Setup")
+    log("=" * 50)
 
     # Load existing config if reconfiguring
     if CONFIG_PATH.exists():
@@ -437,17 +463,17 @@ def cmd_setup(args=None):
         print(f"  Authentication FAILED: {e}")
         print("  Double-check your Client ID and Secret and try again.")
         sys.exit(1)
-    print("  Authentication successful!")
+    log("  Authentication successful!")
 
     # Save config
     existing["api_key"] = api_key
     save_config(existing)
 
-    print(f"\nSetup complete. You're ready to go!")
-    print(f"\nNext steps:")
-    print(f"  python boxcast.py list --start 2020-01-01 --end 2020-12-31")
-    print(f"  python boxcast.py download --start 2020-01-01 --end 2020-12-31 --output E:\\BoxCast")
-    print(f"\nTo reconfigure later: python boxcast.py setup")
+    log(f"\nSetup complete. You're ready to go!")
+    log(f"\nNext steps:")
+    log(f"  python boxcast.py list --start 2020-01-01 --end 2020-12-31")
+    log(f"  python boxcast.py download --start 2020-01-01 --end 2020-12-31 --output E:\\BoxCast")
+    log(f"\nTo reconfigure later: python boxcast.py setup")
 
 
 def cmd_list(args, auth, config):
@@ -455,9 +481,9 @@ def cmd_list(args, auth, config):
     start, end = prompt_date_range(args)
     session = auth.session()
 
-    print(f"\nFetching broadcasts from {start} to {end}...")
+    log(f"\nFetching broadcasts from {start} to {end}...")
     broadcasts = fetch_broadcasts(session, start, end)
-    print(f"Found {len(broadcasts)} broadcast(s)\n")
+    log(f"Found {len(broadcasts)} broadcast(s)\n")
 
     if not broadcasts:
         return
@@ -477,13 +503,13 @@ def cmd_list(args, auth, config):
         if ch not in channels_seen:
             channels_seen[ch] = venue
 
-        print(f"  {d}  {venue:8s}  {name}")
+        log(f"  {d}  {venue:8s}  {name}")
         rows.append([name, d, venue, bid, ch, duration_min])
 
-    print(f"\n--- Channel IDs seen ---")
+    log(f"\n--- Channel IDs seen ---")
     for ch_id, venue in channels_seen.items():
-        print(f"  {ch_id}  -> {venue}")
-    print(f"\nTo map channels, edit nextgen_channels in {CONFIG_PATH}")
+        log(f"  {ch_id}  -> {venue}")
+    log(f"\nTo map channels, edit nextgen_channels in {CONFIG_PATH}")
 
     # Export to CSV if requested
     report_path = getattr(args, "report", None)
@@ -495,7 +521,7 @@ def cmd_list(args, auth, config):
             writer.writerow(["Name", "Date", "Venue", "Broadcast_ID",
                              "Channel_ID", "Duration_Min"])
             writer.writerows(rows)
-        print(f"\nList exported: {report_path.resolve()}")
+        log(f"\nList exported: {report_path.resolve()}")
 
 
 def cmd_download(args, auth, config):
@@ -503,17 +529,17 @@ def cmd_download(args, auth, config):
     start, end = prompt_date_range(args)
     session = auth.session()
 
-    print(f"\nFetching broadcasts from {start} to {end}...")
+    log(f"\nFetching broadcasts from {start} to {end}...")
     broadcasts = fetch_broadcasts(session, start, end)
     total = len(broadcasts)
-    print(f"Found {total} broadcast(s)")
+    log(f"Found {total} broadcast(s)")
 
     if not broadcasts:
         return
 
     output_dir = Path(args.output)
     output_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Output: {output_dir.resolve()}\n")
+    log(f"Output: {output_dir.resolve()}\n")
 
     # Pre-assign filenames to handle collisions
     taken_paths = set()
@@ -527,8 +553,8 @@ def cmd_download(args, auth, config):
         for bc, venue, filepath in work_items:
             name = bc.get("name", bc["id"])
             d = bc.get("starts_at", "")[:10]
-            print(f"  {d}  {venue:8s}  {filepath.name:30s}  {name}")
-        print(f"\n{total} broadcasts would be downloaded")
+            log(f"  {d}  {venue:8s}  {filepath.name:30s}  {name}")
+        log(f"\n{total} broadcasts would be downloaded")
         return
 
     # Process sequentially
@@ -543,12 +569,12 @@ def cmd_download(args, auth, config):
         d = bc.get("starts_at", "")[:10]
         short_label = filepath.stem
 
-        print(f"\n[{i}/{total}] {name}")
-        print(f"  Date: {d}  |  Venue: {venue}  |  File: {filepath.name}")
+        log(f"\n[{i}/{total}] {name}")
+        log(f"  Date: {d}  |  Venue: {venue}  |  File: {filepath.name}")
 
         # Skip existing
         if filepath.exists() and filepath.stat().st_size > 0:
-            print(f"  Already downloaded, skipping")
+            log(f"  Already downloaded, skipping")
             report_rows.append([name, d, venue, "skipped", filepath.name, "", ""])
             skipped += 1
             continue
@@ -562,7 +588,7 @@ def cmd_download(args, auth, config):
             recording_id = detail.get("recording_id")
 
             if not recording_id:
-                print(f"  No recording available, skipping")
+                log(f"  No recording available, skipping")
                 report_rows.append([name, d, venue, "no_recording", "", "", ""])
                 skipped += 1
                 continue
@@ -571,10 +597,10 @@ def cmd_download(args, auth, config):
             download_url = check_existing_download(session, recording_id)
 
             if download_url:
-                print(f"  MP4 already prepared by BoxCast")
+                log(f"  MP4 already prepared by BoxCast")
             else:
                 # Step 3: Trigger MP4 export
-                print(f"  Triggering MP4 export...")
+                log(f"  Triggering MP4 export...")
                 trigger_export(session, recording_id)
 
                 # Step 4: Poll until ready
@@ -588,33 +614,33 @@ def cmd_download(args, auth, config):
                 raise RuntimeError("No download URL returned by BoxCast")
 
             # Step 5: Download the file
-            print(f"  Downloading...")
+            log(f"  Downloading...")
             download_file(download_url, filepath, label=short_label)
             size_mb = filepath.stat().st_size / 1_048_576
-            print(f"  Saved ({size_mb:.1f} MB)")
+            log(f"  Saved ({size_mb:.1f} MB)")
 
             report_rows.append([name, d, venue, "downloaded", filepath.name,
                                 f"{size_mb:.1f}", ""])
             success += 1
 
         except KeyboardInterrupt:
-            print("\n\nInterrupted by user. Partial progress is saved.")
-            print("Run again to resume - existing files will be skipped.")
+            log("\n\nInterrupted by user. Partial progress is saved.")
+            log("Run again to resume - existing files will be skipped.")
             # Write partial report before exiting
             write_report(args.report, report_rows)
             sys.exit(1)
 
         except Exception as e:
-            print(f"  FAILED: {e}")
+            log(f"  FAILED: {e}")
             report_rows.append([name, d, venue, "failed", "", "", str(e)])
             failed += 1
 
     # Summary
-    print(f"\n{'='*50}")
-    print(f"  Downloaded: {success}")
-    print(f"  Skipped:    {skipped}")
-    print(f"  Failed:     {failed}")
-    print(f"{'='*50}")
+    log(f"\n{'='*50}")
+    log(f"  Downloaded: {success}")
+    log(f"  Skipped:    {skipped}")
+    log(f"  Failed:     {failed}")
+    log(f"{'='*50}")
 
     # Write CSV report
     write_report(args.report, report_rows)
@@ -625,39 +651,39 @@ def cmd_delete(args, auth, config):
     start, end = prompt_date_range(args)
     session = auth.session()
 
-    print(f"\nFetching broadcasts from {start} to {end}...")
+    log(f"\nFetching broadcasts from {start} to {end}...")
     broadcasts = fetch_broadcasts(session, start, end)
     total = len(broadcasts)
-    print(f"Found {total} broadcast(s)\n")
+    log(f"Found {total} broadcast(s)\n")
 
     if not broadcasts:
         return
 
     # Always show what would be deleted
-    print(f"--- Broadcasts in range ({total}) ---")
+    log(f"--- Broadcasts in range ({total}) ---")
     for i, bc in enumerate(broadcasts, 1):
         d = bc.get("starts_at", "")[:10]
         venue = detect_venue(bc, config)
         bc["_venue"] = venue
         name = bc.get("name", bc["id"])
-        print(f"  {i:3d}. {d}  {venue:8s}  {name}")
+        log(f"  {i:3d}. {d}  {venue:8s}  {name}")
 
     # Dry run stops here
     if args.dry_run:
-        print(f"\n[DRY RUN] {total} broadcast(s) would be deleted")
+        log(f"\n[DRY RUN] {total} broadcast(s) would be deleted")
         return
 
     # Safety gate
-    print(f"\n{'!'*50}")
-    print(f"  WARNING: You are about to permanently delete")
-    print(f"  {total} broadcast(s) from BoxCast.")
-    print(f"  This CANNOT be undone.")
-    print(f"{'!'*50}")
+    log(f"\n{'!'*50}")
+    log(f"  WARNING: You are about to permanently delete")
+    log(f"  {total} broadcast(s) from BoxCast.")
+    log(f"  This CANNOT be undone.")
+    log(f"{'!'*50}")
     print(f"\n  To confirm, type DELETE (all caps): ", end="")
     confirmation = input().strip()
 
     if confirmation != "DELETE":
-        print("  Cancelled. Nothing was deleted.")
+        log("  Cancelled. Nothing was deleted.")
         return
 
     # Execute deletions
@@ -671,24 +697,24 @@ def cmd_delete(args, auth, config):
         d = bc.get("starts_at", "")[:10]
         venue = bc["_venue"]
 
-        print(f"  [{i}/{total}] Deleting: {name}...", end=" ", flush=True)
+        log(f"  [{i}/{total}] Deleting: {name}...")
 
         try:
             auth.refresh_session(session)
             delete_broadcast(session, bid)
-            print("deleted")
+            log(f"  [{i}/{total}] {name} - deleted")
             report_rows.append([name, d, venue, "deleted", ""])
             deleted += 1
         except Exception as e:
-            print(f"FAILED: {e}")
+            log(f"  [{i}/{total}] {name} - FAILED: {e}")
             report_rows.append([name, d, venue, "failed", str(e)])
             failed += 1
 
     # Summary
-    print(f"\n{'='*50}")
-    print(f"  Deleted: {deleted}")
-    print(f"  Failed:  {failed}")
-    print(f"{'='*50}")
+    log(f"\n{'='*50}")
+    log(f"  Deleted: {deleted}")
+    log(f"  Failed:  {failed}")
+    log(f"{'='*50}")
 
     # Write report
     report_path = getattr(args, "report", None)
@@ -699,7 +725,7 @@ def cmd_delete(args, auth, config):
             writer = csv.writer(f)
             writer.writerow(["Name", "Date", "Venue", "Status", "Error"])
             writer.writerows(report_rows)
-        print(f"\nDelete report saved: {report_path.resolve()}")
+        log(f"\nDelete report saved: {report_path.resolve()}")
 
 
 # ---------------------------------------------------------------------------
@@ -717,6 +743,9 @@ def resolve_api_key(args):
 
 
 def main():
+    setup_logging()
+    logger.info(f"--- boxcast.py {__version__} | {' '.join(sys.argv[1:])} ---")
+
     parser = argparse.ArgumentParser(
         description="BoxCast Broadcast Downloader - download archived broadcasts as MP4",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -754,7 +783,7 @@ def main():
 
     # -- delete --
     p_del = sub.add_parser("delete",
-                           help="Delete broadcasts (protects funerals & CR testimonies)")
+                           help="Delete broadcasts from BoxCast (requires confirmation)")
     p_del.add_argument("--start", help="Start date YYYY-MM-DD")
     p_del.add_argument("--end", help="End date YYYY-MM-DD")
     p_del.add_argument("--dry-run", action="store_true",
@@ -786,15 +815,15 @@ def main():
         print("  python boxcast.py setup\n")
         sys.exit(1)
 
-    print("Authenticating with BoxCast...")
+    log("Authenticating with BoxCast...")
     auth = BoxCastAuth.from_api_key(api_key)
     try:
         auth.get_token()
     except requests.HTTPError as e:
-        print(f"Authentication failed: {e}")
-        print("Run 'python boxcast.py setup' to reconfigure credentials.")
+        log(f"Authentication failed: {e}")
+        log("Run 'python boxcast.py setup' to reconfigure credentials.")
         sys.exit(1)
-    print("Authenticated.\n")
+    log("Authenticated.\n")
 
     config = load_config()
 

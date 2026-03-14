@@ -4,8 +4,9 @@ boxcast_config.json
 # Downloads
 downloads/
 
-# Reports
+# Reports and logs
 *.csv
+boxcast.log
 
 # Python
 __pycache__/
