@@ -347,15 +347,29 @@ def download_file(url, filepath, label=""):
 # Filename
 # ---------------------------------------------------------------------------
 
-def make_filename(broadcast, venue):
+def sanitize_name(name):
+    """Remove characters that are invalid in filenames."""
+    import re
+    cleaned = re.sub(r'[<>:"/\\|?*]', '', name)
+    return re.sub(r'\s+', ' ', cleaned).strip()
+
+
+def make_filename(broadcast, venue, config):
     starts_at = broadcast.get("starts_at", "")
     date_str = starts_at[:10] if starts_at else "unknown-date"
+
+    # To disable broadcast name in filenames, set
+    # "include_broadcast_name": false in boxcast_config.json
+    if config.get("include_broadcast_name", True):
+        name = sanitize_name(broadcast.get("name", ""))
+        return f"{date_str}-{venue} {name}.mp4"
+
     return f"{date_str}-{venue}.mp4"
 
 
-def resolve_filepath(output_dir, broadcast, venue, taken_paths):
+def resolve_filepath(output_dir, broadcast, venue, taken_paths, config):
     """Get a unique filepath, appending -2, -3 etc. on collision."""
-    base = make_filename(broadcast, venue)
+    base = make_filename(broadcast, venue, config)
     stem = base.rsplit(".", 1)[0]
     filepath = output_dir / base
 
@@ -546,7 +560,7 @@ def cmd_download(args, auth, config):
     work_items = []
     for bc in broadcasts:
         venue = detect_venue(bc, config)
-        filepath = resolve_filepath(output_dir, bc, venue, taken_paths)
+        filepath = resolve_filepath(output_dir, bc, venue, taken_paths, config)
         work_items.append((bc, venue, filepath))
 
     if args.dry_run:
@@ -697,7 +711,11 @@ def cmd_download(args, auth, config):
                     failed += 1
 
                 else:
-                    # Still processing
+                    # Still processing - show per-broadcast status
+                    progress = status
+                    if ":" in status:
+                        progress = f"processing ({status.split(':')[1]}%)"
+                    log(f"    {name}: {progress}")
                     still_pending.append((bc, venue, filepath, name, d, recording_id))
 
             except KeyboardInterrupt:
@@ -712,10 +730,9 @@ def cmd_download(args, auth, config):
         pending = still_pending
 
         if pending:
-            # Show status
             elapsed = int(time.time() - start_time)
-            log(f"  ... {len(pending)} still processing "
-                f"({success} downloaded, {elapsed}s elapsed)")
+            log(f"  --- {len(pending)} pending, {success} downloaded, "
+                f"{elapsed}s elapsed ---")
             time.sleep(args.poll_interval)
 
     # Handle timeouts
