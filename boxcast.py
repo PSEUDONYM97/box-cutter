@@ -413,14 +413,22 @@ def prompt_date_range(args):
 # CSV report
 # ---------------------------------------------------------------------------
 
-def write_report(report_path, rows):
+def write_report(report_path, rows, append=True):
     report_path = Path(report_path)
     report_path.parent.mkdir(parents=True, exist_ok=True)
-    with open(report_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["Name", "Date", "Venue", "Status", "Filename", "Size_MB", "Error"])
-        writer.writerows(rows)
-    log(f"\nReport saved: {report_path.resolve()}")
+    file_exists = report_path.exists() and report_path.stat().st_size > 0
+
+    if append and file_exists:
+        with open(report_path, "a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerows(rows)
+        log(f"\nReport updated ({len(rows)} rows appended): {report_path.resolve()}")
+    else:
+        with open(report_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(["Name", "Date", "Venue", "Status", "Filename", "Size_MB", "Error"])
+            writer.writerows(rows)
+        log(f"\nReport saved ({len(rows)} rows): {report_path.resolve()}")
 
 
 # ---------------------------------------------------------------------------
@@ -630,7 +638,7 @@ def cmd_download(args, auth, config):
 
         except KeyboardInterrupt:
             log("\n\nInterrupted during export phase.")
-            write_report(args.report, report_rows)
+            write_report(args.report, report_rows, append=not args.new_report)
             sys.exit(1)
         except Exception as e:
             log(f"    FAILED: {e}")
@@ -660,7 +668,7 @@ def cmd_download(args, auth, config):
             success += 1
         except KeyboardInterrupt:
             log("\n\nInterrupted. Run again to resume.")
-            write_report(args.report, report_rows)
+            write_report(args.report, report_rows, append=not args.new_report)
             sys.exit(1)
         except Exception as e:
             log(f"    FAILED: {e}")
@@ -720,7 +728,7 @@ def cmd_download(args, auth, config):
 
             except KeyboardInterrupt:
                 log("\n\nInterrupted. Run again to resume.")
-                write_report(args.report, report_rows)
+                write_report(args.report, report_rows, append=not args.new_report)
                 sys.exit(1)
             except Exception as e:
                 log(f"  ERROR polling {name}: {e}")
@@ -753,7 +761,7 @@ def cmd_download(args, auth, config):
     log(f"{'='*50}")
 
     # Write CSV report
-    write_report(args.report, report_rows)
+    write_report(args.report, report_rows, append=not args.new_report)
 
 
 def cmd_delete(args, auth, config):
@@ -886,6 +894,8 @@ def main():
                        help="Where to save CSV report (default: ./boxcast_report.csv)")
     p_dl.add_argument("--dry-run", action="store_true",
                        help="Preview what would be downloaded")
+    p_dl.add_argument("--new-report", action="store_true",
+                       help="Start a fresh report instead of appending to existing")
     p_dl.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL,
                        help=f"Seconds between status checks (default: {DEFAULT_POLL_INTERVAL})")
     p_dl.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
