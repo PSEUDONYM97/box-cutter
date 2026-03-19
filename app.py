@@ -319,21 +319,6 @@ total_dur = sum(bc["_duration_sec"] for bc in selected)
 st.caption(f"**{sel_count} selected** -- "
            f"~{format_duration(total_dur)} total duration")
 
-# Quick select buttons
-qcol1, qcol2, qcol3 = st.columns([1, 1, 4])
-with qcol1:
-    if st.button("Select All", key="sel_all"):
-        st.session_state.broadcast_table = {
-            "edited_rows": {i: {"Select": True} for i in range(len(df))}
-        }
-        st.rerun()
-with qcol2:
-    if st.button("Select None", key="sel_none"):
-        st.session_state.broadcast_table = {
-            "edited_rows": {i: {"Select": False} for i in range(len(df))}
-        }
-        st.rerun()
-
 # CSV export
 csv_buf = io.StringIO()
 edited_df.drop(columns=["Select"]).to_csv(csv_buf, index=False)
