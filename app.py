@@ -57,8 +57,8 @@ def init_state():
         # Broadcasts
         "broadcasts": [],
         "fetched": False,
-        "fetch_start": None,
-        "fetch_end": None,
+        "last_fetch_start": None,
+        "last_fetch_end": None,
         # Download state
         "dl_running": False,
         "dl_files": [],
@@ -208,11 +208,11 @@ st.markdown("## Step 1: Fetch Broadcasts")
 
 col1, col2, col3 = st.columns([2, 2, 2])
 with col1:
-    fetch_start = st.date_input("Start Date", value=date(2020, 1, 1), key="fetch_start")
+    fetch_start = st.date_input("Start Date", value=date(2020, 1, 1), key="inp_fetch_start")
 with col2:
-    fetch_end = st.date_input("End Date", value=date.today(), key="fetch_end")
+    fetch_end = st.date_input("End Date", value=date.today(), key="inp_fetch_end")
 with col3:
-    st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown("")  # spacer
     fetch_btn = st.button("Fetch Broadcasts", type="primary", use_container_width=True)
 
 if fetch_btn:
@@ -230,8 +230,8 @@ if fetch_btn:
             bc["_channel"] = bc.get("channel_id", "")
         st.session_state.broadcasts = raw
         st.session_state.fetched = True
-        st.session_state.fetch_start = fetch_start
-        st.session_state.fetch_end = fetch_end
+        st.session_state.last_fetch_start = fetch_start
+        st.session_state.last_fetch_end = fetch_end
         # Clear downstream state
         st.session_state.dl_files = []
         st.session_state.dl_done = False
