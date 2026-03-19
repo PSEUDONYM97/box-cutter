@@ -1,6 +1,6 @@
 """
 BoxCast Archiver - Streamlit Web UI
-Wraps the boxcast.py backend with an interactive browser interface.
+Pipeline flow: Fetch -> Filter/Select -> Download / Verify / Delete
 """
 
 import streamlit as st
@@ -10,8 +10,9 @@ import requests
 import pandas as pd
 from datetime import datetime, date
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import io
-import os
+import json
 
 import boxcast
 
@@ -24,93 +25,69 @@ st.set_page_config(
     page_icon=":movie_camera:",
     layout="wide",
     initial_sidebar_state="expanded",
+    menu_items={"Get help": None, "Report a Bug": None, "About": None},
 )
 
-# ---------------------------------------------------------------------------
-# Custom CSS (approximate the spec)
-# ---------------------------------------------------------------------------
-
+# Hide deploy button and hamburger menu
 st.markdown("""
 <style>
-    /* Dark sidebar */
-    section[data-testid="stSidebar"] {
-        background-color: #111111;
-    }
-    section[data-testid="stSidebar"] * {
-        color: #FAFAFA !important;
-    }
+    #MainMenu {visibility: hidden;}
+    header [data-testid="stToolbar"] {visibility: hidden;}
+    section[data-testid="stSidebar"] { background-color: #111111; }
+    section[data-testid="stSidebar"] * { color: #FAFAFA !important; }
     section[data-testid="stSidebar"] .stTextInput label,
-    section[data-testid="stSidebar"] .stSelectbox label {
+    section[data-testid="stSidebar"] .stSelectbox label,
+    section[data-testid="stSidebar"] .stMultiSelect label {
         color: #999999 !important;
     }
-    section[data-testid="stSidebar"] hr {
-        border-color: #333333;
-    }
-
-    /* Tighter tab styling */
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 0px;
-    }
-    .stTabs [data-baseweb="tab"] {
-        padding: 12px 24px;
-    }
+    section[data-testid="stSidebar"] hr { border-color: #333333; }
 </style>
 """, unsafe_allow_html=True)
 
+
 # ---------------------------------------------------------------------------
-# Session state init
+# Session state
 # ---------------------------------------------------------------------------
 
 def init_state():
     defaults = {
         "auth": None,
-        "session": None,
         "connected": False,
         "config": {},
-        # List
-        "list_broadcasts": [],
-        "list_fetched": False,
-        # Download
+        # Broadcasts
+        "broadcasts": [],
+        "fetched": False,
+        "fetch_start": None,
+        "fetch_end": None,
+        # Download state
         "dl_running": False,
         "dl_files": [],
         "dl_overall_pct": 0,
         "dl_completed": 0,
         "dl_total": 0,
-        "dl_phase": "",
         "dl_info": "",
         "dl_done": False,
-        # Verify
+        # Verify state
         "verify_results": [],
         "verify_summary": {"ok": 0, "mismatch": 0, "corrupt": 0, "missing": 0},
         "verify_last_scan": None,
-        "verify_running": False,
-        "verify_fix_running": False,
-        # Delete
-        "del_broadcasts": [],
-        "del_fetched": False,
-        "del_running": False,
+        # Delete state
         "del_results": [],
     }
     for k, v in defaults.items():
         if k not in st.session_state:
             st.session_state[k] = v
 
-
 init_state()
+
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-def mask_key(key):
-    if not key or len(key) < 10:
-        return key
-    return "*" * 12 + key[-6:]
-
-
 def format_duration(seconds):
     if not seconds:
-        return "--:--:--"
+        return ""
     h = int(seconds // 3600)
     m = int((seconds % 3600) // 60)
     s = int(seconds % 60)
@@ -118,33 +95,25 @@ def format_duration(seconds):
 
 
 def date_to_str(d):
-    """Convert date/datetime to YYYY-MM-DD string."""
     if isinstance(d, (date, datetime)):
         return d.strftime("%Y-%m-%d")
     return str(d)
 
 
 def try_connect(api_key):
-    """Attempt authentication with the given API key."""
     try:
         auth = boxcast.BoxCastAuth.from_api_key(api_key)
         auth.get_token()
-        session = auth.session()
         st.session_state.auth = auth
-        st.session_state.session = session
         st.session_state.connected = True
         return True
     except Exception:
         st.session_state.auth = None
-        st.session_state.session = None
         st.session_state.connected = False
         return False
 
 
-# ---------------------------------------------------------------------------
-# Auto-connect on startup
-# ---------------------------------------------------------------------------
-
+# Auto-connect
 if st.session_state.auth is None:
     config = boxcast.load_config()
     st.session_state.config = config
@@ -154,208 +123,278 @@ if st.session_state.auth is None:
 
 
 # ---------------------------------------------------------------------------
-# Sidebar
+# Sidebar: Setup & Config
 # ---------------------------------------------------------------------------
 
 with st.sidebar:
-    st.markdown("### Setup & Status")
+    st.markdown("### BoxCast Archiver")
     st.divider()
 
-    # Connection status
     if st.session_state.connected:
         st.success("Connected to BoxCast API")
-        st.caption("Session active")
+        if st.session_state.auth:
+            remaining = int(st.session_state.auth.token_expiry - time.time())
+            st.caption(f"Token expires in {remaining // 60}m")
     else:
         st.error("Not connected")
-        st.caption("Enter your API key below")
 
     st.divider()
-    st.markdown("##### Configuration")
-
-    # API Key
+    st.markdown("##### API Key")
     config = st.session_state.config
     current_key = config.get("api_key", "")
-    new_key = st.text_input(
-        "API Key (Client ID:Secret)",
-        value=current_key,
-        type="password",
-        key="sidebar_api_key",
-    )
+    new_key = st.text_input("Client ID:Secret", value=current_key,
+                            type="password", key="sb_key")
     if new_key != current_key:
         config["api_key"] = new_key
         boxcast.save_config(config)
         st.session_state.config = config
-        if new_key:
-            if try_connect(new_key):
-                st.rerun()
+        if new_key and try_connect(new_key):
+            st.rerun()
 
-    # Output Directory
-    output_dir = st.text_input(
-        "Output Directory",
-        value=config.get("output_dir", "./downloads"),
-        key="sidebar_output_dir",
-    )
+    st.divider()
+    st.markdown("##### Output Directory")
+    output_dir = st.text_input("Path", value=config.get("output_dir", "./downloads"),
+                               key="sb_output", label_visibility="collapsed")
     if output_dir != config.get("output_dir", "./downloads"):
         config["output_dir"] = output_dir
         boxcast.save_config(config)
         st.session_state.config = config
 
     st.divider()
-    st.markdown("##### Session Info")
-    if st.session_state.connected and st.session_state.auth:
-        auth = st.session_state.auth
-        remaining = int(auth.token_expiry - time.time()) if auth.token_expiry else 0
-        st.caption(f"Token expires in: {remaining // 60}m")
-    else:
-        st.caption("Not authenticated")
+    st.markdown("##### Venue Mapping")
+    st.caption("NextGen channel IDs (one per line)")
+    ng_channels = config.get("nextgen_channels", [])
+    ng_text = st.text_area("NextGen Channels", value="\n".join(ng_channels),
+                           height=80, key="sb_ng_channels", label_visibility="collapsed")
+    new_ng = [c.strip() for c in ng_text.split("\n") if c.strip()]
+    if new_ng != ng_channels:
+        config["nextgen_channels"] = new_ng
+        boxcast.save_config(config)
+        st.session_state.config = config
+
+    st.caption("NextGen name patterns")
+    ng_patterns = config.get("nextgen_patterns", ["nextgen", "next gen", "next-gen"])
+    ng_pat_text = st.text_area("Patterns", value="\n".join(ng_patterns),
+                               height=60, key="sb_ng_patterns", label_visibility="collapsed")
+    new_pat = [p.strip() for p in ng_pat_text.split("\n") if p.strip()]
+    if new_pat != ng_patterns:
+        config["nextgen_patterns"] = new_pat
+        boxcast.save_config(config)
+        st.session_state.config = config
+
+    st.caption("Set `include_broadcast_name` in config to control filenames")
+    inc_name = config.get("include_broadcast_name", True)
+    new_inc = st.checkbox("Include broadcast name in filename", value=inc_name, key="sb_inc_name")
+    if new_inc != inc_name:
+        config["include_broadcast_name"] = new_inc
+        boxcast.save_config(config)
+        st.session_state.config = config
 
 
 # ---------------------------------------------------------------------------
-# Guard: must be connected for all tabs
+# Guard
 # ---------------------------------------------------------------------------
 
 if not st.session_state.connected:
     st.warning("Enter your BoxCast API key in the sidebar to get started.")
     st.stop()
 
-# Refresh session token if needed
-st.session_state.auth.refresh_session(st.session_state.session)
 
-# ---------------------------------------------------------------------------
-# Tabs
-# ---------------------------------------------------------------------------
+# ===========================================================================
+# STEP 1: FETCH BROADCASTS
+# ===========================================================================
 
-tab_list, tab_download, tab_verify, tab_delete = st.tabs([
-    "List & Discover",
-    "Download MP4s",
-    "Verify Files",
-    "Delete",
+st.markdown("## Step 1: Fetch Broadcasts")
+
+col1, col2, col3 = st.columns([2, 2, 2])
+with col1:
+    fetch_start = st.date_input("Start Date", value=date(2020, 1, 1), key="fetch_start")
+with col2:
+    fetch_end = st.date_input("End Date", value=date.today(), key="fetch_end")
+with col3:
+    st.markdown("<br>", unsafe_allow_html=True)
+    fetch_btn = st.button("Fetch Broadcasts", type="primary", use_container_width=True)
+
+if fetch_btn:
+    with st.spinner("Fetching broadcasts from BoxCast..."):
+        session = st.session_state.auth.session()
+        config = st.session_state.config
+        raw = boxcast.fetch_broadcasts(session, date_to_str(fetch_start), date_to_str(fetch_end))
+        for bc in raw:
+            bc["_venue"] = boxcast.detect_venue(bc, config)
+            bc["_date"] = (bc.get("starts_at", "") or "")[:10]
+            dur = bc.get("recording_duration_seconds", 0) or 0
+            bc["_duration_sec"] = dur
+            bc["_duration"] = format_duration(dur)
+            bc["_name"] = bc.get("name", bc["id"])
+            bc["_channel"] = bc.get("channel_id", "")
+        st.session_state.broadcasts = raw
+        st.session_state.fetched = True
+        st.session_state.fetch_start = fetch_start
+        st.session_state.fetch_end = fetch_end
+        # Clear downstream state
+        st.session_state.dl_files = []
+        st.session_state.dl_done = False
+        st.session_state.verify_results = []
+        st.session_state.del_results = []
+
+if not st.session_state.fetched:
+    st.info("Select a date range and click Fetch to begin.")
+    st.stop()
+
+
+# ===========================================================================
+# STEP 2: FILTER & SELECT
+# ===========================================================================
+
+broadcasts = st.session_state.broadcasts
+
+if not broadcasts:
+    st.warning("No broadcasts found in that date range.")
+    st.stop()
+
+st.divider()
+st.markdown(f"## Step 2: Filter & Select ({len(broadcasts)} broadcasts)")
+
+# Filters
+fcol1, fcol2, fcol3 = st.columns([2, 2, 2])
+with fcol1:
+    venues = sorted(set(bc["_venue"] for bc in broadcasts))
+    venue_filter = st.multiselect("Filter by Venue", venues, default=venues, key="venue_filter")
+with fcol2:
+    name_search = st.text_input("Search by Name", key="name_search", placeholder="Type to filter...")
+with fcol3:
+    sort_by = st.selectbox("Sort by", ["Date", "Name", "Venue", "Duration"], key="sort_by")
+
+# Apply filters
+filtered = broadcasts
+if venue_filter:
+    filtered = [bc for bc in filtered if bc["_venue"] in venue_filter]
+if name_search:
+    term = name_search.lower()
+    filtered = [bc for bc in filtered if term in bc["_name"].lower()]
+
+# Sort
+sort_map = {"Date": "_date", "Name": "_name", "Venue": "_venue", "Duration": "_duration_sec"}
+sort_key = sort_map[sort_by]
+filtered = sorted(filtered, key=lambda bc: bc.get(sort_key, ""))
+
+# Build dataframe for display
+df = pd.DataFrame([{
+    "Select": True,
+    "Date": bc["_date"],
+    "Name": bc["_name"],
+    "Venue": bc["_venue"],
+    "Duration": bc["_duration"],
+    "Channel ID": bc["_channel"],
+    "ID": bc["id"],
+} for bc in filtered])
+
+if df.empty:
+    st.warning("No broadcasts match your filters.")
+    st.stop()
+
+# Selectable table
+st.caption(f"Showing {len(filtered)} of {len(broadcasts)} broadcasts")
+
+edited_df = st.data_editor(
+    df,
+    column_config={
+        "Select": st.column_config.CheckboxColumn("Select", default=True),
+        "ID": None,  # hidden
+        "Channel ID": st.column_config.TextColumn("Channel ID", width="small"),
+    },
+    use_container_width=True,
+    hide_index=True,
+    key="broadcast_table",
+)
+
+# Get selected broadcast IDs
+selected_ids = set(edited_df[edited_df["Select"]]["ID"].tolist())
+selected = [bc for bc in filtered if bc["id"] in selected_ids]
+
+# Selection summary
+sel_count = len(selected)
+total_dur = sum(bc["_duration_sec"] for bc in selected)
+st.caption(f"**{sel_count} selected** -- "
+           f"~{format_duration(total_dur)} total duration")
+
+# Quick select buttons
+qcol1, qcol2, qcol3 = st.columns([1, 1, 4])
+with qcol1:
+    if st.button("Select All", key="sel_all"):
+        st.session_state.broadcast_table = {
+            "edited_rows": {i: {"Select": True} for i in range(len(df))}
+        }
+        st.rerun()
+with qcol2:
+    if st.button("Select None", key="sel_none"):
+        st.session_state.broadcast_table = {
+            "edited_rows": {i: {"Select": False} for i in range(len(df))}
+        }
+        st.rerun()
+
+# CSV export
+csv_buf = io.StringIO()
+edited_df.drop(columns=["Select"]).to_csv(csv_buf, index=False)
+st.download_button("Export List as CSV", data=csv_buf.getvalue(),
+                   file_name="boxcast_broadcasts.csv", mime="text/csv")
+
+if sel_count == 0:
+    st.info("Select at least one broadcast to continue.")
+    st.stop()
+
+
+# ===========================================================================
+# STEP 3: ACTION
+# ===========================================================================
+
+st.divider()
+st.markdown("## Step 3: Choose Action")
+
+action_tab_dl, action_tab_verify, action_tab_delete = st.tabs([
+    "Download Selected",
+    "Verify Selected",
+    "Delete Selected",
 ])
 
 
-# ===== TAB 1: LIST & DISCOVER =====
+# ----- DOWNLOAD -----
 
-with tab_list:
-    st.markdown("## List & Discover")
-    st.caption("Fetch broadcasts from your BoxCast account for a date range. "
-               "Results include venue detection and can be exported to CSV.")
+with action_tab_dl:
+    st.markdown("### Download Selected Broadcasts")
+    st.caption(f"Download {sel_count} broadcasts as MP4 to: "
+               f"`{st.session_state.config.get('output_dir', './downloads')}`")
 
-    col1, col2, col3, col4 = st.columns([2, 2, 2, 2])
-    with col1:
-        list_start = st.date_input("Start Date", value=date(2020, 1, 1), key="list_start_input")
-    with col2:
-        list_end = st.date_input("End Date", value=date.today(), key="list_end_input")
-    with col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        fetch_btn = st.button("Fetch Broadcasts", type="primary", key="list_fetch")
-    with col4:
-        st.markdown("<br>", unsafe_allow_html=True)
-        # Export CSV button rendered after fetch
+    speed_labels = {"low": "Low (2 parallel)", "medium": "Medium (5 parallel)",
+                    "max": "Max (10 parallel)"}
+    dl_speed = st.selectbox("Download Speed", ["low", "medium", "max"],
+                            index=1, format_func=lambda x: speed_labels[x], key="dl_speed")
 
-    if fetch_btn:
-        with st.spinner("Fetching broadcasts..."):
-            session = st.session_state.session
-            config = st.session_state.config
-            broadcasts = boxcast.fetch_broadcasts(
-                session, date_to_str(list_start), date_to_str(list_end)
-            )
-            # Enrich with venue and duration
-            for bc in broadcasts:
-                bc["_venue"] = boxcast.detect_venue(bc, config)
-                dur = bc.get("recording_duration_seconds", 0) or 0
-                bc["_duration"] = format_duration(dur)
-                bc["_date"] = (bc.get("starts_at", "") or "")[:10]
-            st.session_state.list_broadcasts = broadcasts
-            st.session_state.list_fetched = True
-
-    broadcasts = st.session_state.list_broadcasts
-
-    if st.session_state.list_fetched and broadcasts:
-        st.markdown(f"**{len(broadcasts)} broadcasts found**")
-
-        df = pd.DataFrame([{
-            "Date": bc["_date"],
-            "Name": bc.get("name", bc["id"]),
-            "Venue": bc["_venue"],
-            "Duration": bc["_duration"],
-        } for bc in broadcasts])
-
-        st.dataframe(df, use_container_width=True, hide_index=True)
-
-        # CSV export
-        csv_buf = io.StringIO()
-        df.to_csv(csv_buf, index=False)
-        with col4:
-            st.download_button(
-                "Export CSV",
-                data=csv_buf.getvalue(),
-                file_name="boxcast_broadcasts.csv",
-                mime="text/csv",
-            )
-
-    elif st.session_state.list_fetched:
-        st.info("No broadcasts found in that date range.")
-
-
-# ===== TAB 2: DOWNLOAD MP4s =====
-
-with tab_download:
-    st.markdown("## Download MP4s")
-    st.caption("Select a date range and download speed, then trigger the MP4 build "
-               "and download process. Files save to your configured output directory.")
-
-    col1, col2, col3 = st.columns([2, 2, 3])
-    with col1:
-        dl_start = st.date_input("Start Date", value=date(2020, 1, 1), key="dl_start_input")
-    with col2:
-        dl_end = st.date_input("End Date", value=date.today(), key="dl_end_input")
-    with col3:
-        speed_labels = {"low": "Low (2 parallel)", "medium": "Medium (5 parallel)",
-                        "max": "Max (10 parallel)"}
-        dl_speed = st.selectbox("Download Speed", ["low", "medium", "max"],
-                                index=1, format_func=lambda x: speed_labels[x],
-                                key="dl_speed_input")
-
-    # Download worker function (runs in background thread)
-    def _download_worker(start, end, speed, output_dir):
+    def _download_worker(selected_bcs, speed, output_dir):
         try:
             auth = st.session_state.auth
             session = auth.session()
             config = st.session_state.config
             workers = boxcast.SPEED_PROFILES.get(speed, 5)
-
-            st.session_state.dl_phase = "fetching"
-            st.session_state.dl_info = "Fetching broadcast list..."
-
-            broadcasts = boxcast.fetch_broadcasts(session, start, end)
-            total = len(broadcasts)
+            total = len(selected_bcs)
             st.session_state.dl_total = total
+            st.session_state.dl_completed = 0
 
-            if not total:
-                st.session_state.dl_phase = "done"
-                st.session_state.dl_info = "No broadcasts found."
-                st.session_state.dl_running = False
-                st.session_state.dl_done = True
-                return
-
-            # Build file list
             output_path = Path(output_dir)
             output_path.mkdir(parents=True, exist_ok=True)
             taken = set()
             files = []
-            for bc in broadcasts:
-                venue = boxcast.detect_venue(bc, config)
+            for bc in selected_bcs:
+                venue = bc["_venue"]
                 filepath = boxcast.resolve_filepath(output_path, bc, venue, taken, config)
-                name = bc.get("name", bc["id"])
-                d = (bc.get("starts_at", "") or "")[:10]
-                dur = bc.get("recording_duration_seconds", 0) or 0
                 files.append({
-                    "name": name,
+                    "name": bc["_name"],
                     "filename": filepath.name,
                     "filepath": str(filepath),
                     "venue": venue,
-                    "date": d,
-                    "duration": format_duration(dur),
+                    "date": bc["_date"],
+                    "duration": bc["_duration"],
                     "status": "queued",
                     "progress_pct": 0,
                     "size_mb": "",
@@ -365,9 +404,7 @@ with tab_download:
             st.session_state.dl_files = files
 
             # Phase 1: Trigger exports
-            st.session_state.dl_phase = "triggering"
-            st.session_state.dl_info = "Getting recording IDs and triggering exports..."
-
+            st.session_state.dl_info = "Triggering exports..."
             pending = []
             ready = []
 
@@ -375,7 +412,6 @@ with tab_download:
                 if boxcast._shutdown.is_set():
                     return
                 bc = f["broadcast"]
-                bid = bc["id"]
                 filepath = Path(f["filepath"])
 
                 if filepath.exists() and filepath.stat().st_size > 0:
@@ -387,7 +423,7 @@ with tab_download:
 
                 try:
                     auth.refresh_session(session)
-                    detail = boxcast.get_broadcast_detail(session, bid)
+                    detail = boxcast.get_broadcast_detail(session, bc["id"])
                     rec_id = detail.get("recording_id")
                     if not rec_id:
                         files[i]["status"] = "skipped"
@@ -408,10 +444,7 @@ with tab_download:
                     files[i]["error"] = str(e)
                     st.session_state.dl_completed += 1
 
-            # Phase 2+3: Download ready + poll pending
-            st.session_state.dl_phase = "downloading"
-            st.session_state.dl_info = f"Downloading... ({len(ready)} ready, {len(pending)} exporting)"
-
+            # Download function
             def do_download(idx, url):
                 f = files[idx]
                 filepath = Path(f["filepath"])
@@ -432,30 +465,21 @@ with tab_download:
                     f["status"] = "complete"
                     f["progress_pct"] = 100
                     f["size_mb"] = f"{filepath.stat().st_size / 1048576:.1f}"
-                    st.session_state.dl_completed += 1
-                    _update_overall()
                 except Exception as e:
                     f["status"] = "failed"
                     f["error"] = str(e)
-                    st.session_state.dl_completed += 1
-                    _update_overall()
-
-            def _update_overall():
-                total = st.session_state.dl_total
+                st.session_state.dl_completed += 1
                 done = st.session_state.dl_completed
                 st.session_state.dl_overall_pct = int(done * 100 / total) if total else 0
 
-            from concurrent.futures import ThreadPoolExecutor, as_completed
-
-            pool = ThreadPoolExecutor(max_workers=workers)
-
-            # Download already-ready files
+            # Phase 2+3: Download + Poll
+            st.session_state.dl_info = "Downloading..."
+            pool = ThreadPoolExecutor(max_workers=min(workers, len(ready) + len(pending) or 1))
             futures = {}
-            for idx, url in ready:
-                fut = pool.submit(do_download, idx, url)
-                futures[fut] = idx
 
-            # Poll pending and download as they become ready
+            for idx, url in ready:
+                futures[pool.submit(do_download, idx, url)] = idx
+
             poll_start = time.time()
             while pending and (time.time() - poll_start) < 1800:
                 if boxcast._shutdown.is_set():
@@ -469,16 +493,10 @@ with tab_download:
                             session=session)
                         data = resp.json()
                         status = data.get("download_status", "")
-
                         if status == "ready":
                             url = data.get("download_url", "")
                             if url:
-                                fut = pool.submit(do_download, idx, url)
-                                futures[fut] = idx
-                            else:
-                                files[idx]["status"] = "failed"
-                                files[idx]["error"] = "No download URL"
-                                st.session_state.dl_completed += 1
+                                futures[pool.submit(do_download, idx, url)] = idx
                         elif status == "failed":
                             files[idx]["status"] = "failed"
                             files[idx]["error"] = "Export failed"
@@ -486,191 +504,139 @@ with tab_download:
                         else:
                             pct = 0
                             if ":" in status:
-                                try:
-                                    pct = int(status.split(":")[1])
-                                except ValueError:
-                                    pass
-                            files[idx]["status"] = "exporting"
+                                try: pct = int(status.split(":")[1])
+                                except: pass
                             files[idx]["progress_pct"] = pct
                             still_pending.append((idx, rec_id))
                     except Exception as e:
                         files[idx]["status"] = "failed"
                         files[idx]["error"] = str(e)
                         st.session_state.dl_completed += 1
-
                 pending = still_pending
-                _update_overall()
-
-                downloads_active = len([f for f in futures if not f.done()])
+                done = st.session_state.dl_completed
+                st.session_state.dl_overall_pct = int(done * 100 / total) if total else 0
                 st.session_state.dl_info = (
-                    f"{len(pending)} exporting, {downloads_active} downloading, "
-                    f"{st.session_state.dl_completed}/{st.session_state.dl_total} done"
+                    f"{len(pending)} exporting, "
+                    f"{st.session_state.dl_completed}/{total} done"
                 )
                 if pending:
                     time.sleep(5)
 
-            # Wait for remaining downloads
             for fut in as_completed(futures):
                 pass
-
             pool.shutdown(wait=True)
-            _update_overall()
-            st.session_state.dl_phase = "done"
+
+            done = st.session_state.dl_completed
+            st.session_state.dl_overall_pct = int(done * 100 / total) if total else 0
             st.session_state.dl_info = "Download complete."
             st.session_state.dl_running = False
             st.session_state.dl_done = True
 
         except Exception as e:
-            st.session_state.dl_phase = "done"
             st.session_state.dl_info = f"Error: {e}"
             st.session_state.dl_running = False
             st.session_state.dl_done = True
 
-    # Trigger button
-    dl_disabled = st.session_state.dl_running
-    if st.button("Trigger & Download MP4s", type="primary",
-                 use_container_width=True, disabled=dl_disabled, key="dl_trigger"):
-        st.session_state.dl_running = True
-        st.session_state.dl_done = False
-        st.session_state.dl_files = []
-        st.session_state.dl_completed = 0
-        st.session_state.dl_total = 0
-        st.session_state.dl_overall_pct = 0
-        boxcast._shutdown.clear()
-
-        output_dir = st.session_state.config.get("output_dir", "./downloads")
-        t = threading.Thread(
-            target=_download_worker,
-            args=(date_to_str(dl_start), date_to_str(dl_end), dl_speed, output_dir),
-            daemon=True,
-        )
-        t.start()
-        st.rerun()
-
-    # Stop button
-    if st.session_state.dl_running:
-        if st.button("Stop Downloads", key="dl_stop"):
-            boxcast._shutdown.set()
-            st.session_state.dl_running = False
-            st.session_state.dl_info = "Stopped by user."
+    # Buttons
+    bcol1, bcol2 = st.columns([3, 1])
+    with bcol1:
+        dl_disabled = st.session_state.dl_running
+        if st.button(f"Download {sel_count} Broadcasts", type="primary",
+                     use_container_width=True, disabled=dl_disabled, key="dl_go"):
+            st.session_state.dl_running = True
+            st.session_state.dl_done = False
+            st.session_state.dl_completed = 0
+            st.session_state.dl_overall_pct = 0
+            boxcast._shutdown.clear()
+            output_dir = st.session_state.config.get("output_dir", "./downloads")
+            t = threading.Thread(target=_download_worker,
+                                 args=(selected, dl_speed, output_dir), daemon=True)
+            t.start()
             st.rerun()
+    with bcol2:
+        if st.session_state.dl_running:
+            if st.button("Stop", key="dl_stop", type="secondary"):
+                boxcast._shutdown.set()
+                st.session_state.dl_running = False
+                st.session_state.dl_info = "Stopped."
+                st.rerun()
 
-    st.divider()
-
-    # Progress display (auto-refreshing fragment)
+    # Progress display
     @st.fragment(run_every=2 if st.session_state.dl_running else None)
-    def download_progress():
+    def dl_progress():
         files = st.session_state.dl_files
+        if not files:
+            return
+
         total = st.session_state.dl_total
         completed = st.session_state.dl_completed
 
-        if not files and not st.session_state.dl_running:
-            st.caption("No downloads in progress. Set a date range and click the button above.")
-            return
-
-        # Header
-        col_a, col_b = st.columns([3, 1])
-        col_a.markdown("### Download Progress")
-        col_b.markdown(f"**{completed} of {total} files complete**")
-
-        # Overall progress
-        st.caption("Overall Progress")
+        st.markdown(f"**{completed} of {total} complete**")
         st.progress(st.session_state.dl_overall_pct / 100)
-        st.caption(f"{st.session_state.dl_overall_pct}%")
 
-        # Per-file cards
         for f in files:
             with st.container(border=True):
                 c1, c2 = st.columns([5, 1])
                 c1.markdown(f"**{f['filename']}**")
-
-                status = f["status"]
-                if status == "complete":
-                    c2.markdown(":green[Complete]")
-                elif status == "downloading":
+                s = f["status"]
+                if s == "complete":
+                    c2.markdown(":green[Done]")
+                elif s == "downloading":
                     c2.markdown(f":blue[{f['progress_pct']}%]")
-                elif status == "exporting":
-                    pct = f["progress_pct"]
-                    c2.markdown(f":orange[Exporting {pct}%]" if pct else ":orange[Exporting...]")
-                elif status == "failed":
-                    c2.markdown(f":red[Failed]")
-                elif status == "skipped":
+                elif s == "exporting":
+                    c2.markdown(f":orange[Export {f['progress_pct']}%]" if f['progress_pct'] else ":orange[Exporting]")
+                elif s == "failed":
+                    c2.markdown(":red[Failed]")
+                elif s == "skipped":
                     c2.markdown(":gray[Skipped]")
                 else:
                     c2.markdown(":gray[Queued]")
 
-                pct = f["progress_pct"]
-                if status in ("downloading", "complete"):
-                    st.progress(pct / 100)
-                elif status == "exporting":
-                    st.progress(pct / 100 if pct else 0)
+                if s in ("downloading", "complete"):
+                    st.progress(f["progress_pct"] / 100)
 
-                meta_parts = []
+                parts = [f["venue"], f["duration"]]
                 if f["size_mb"]:
-                    meta_parts.append(f"{f['size_mb']} MB")
-                meta_parts.append(f["venue"])
-                meta_parts.append(f["duration"])
+                    parts.insert(0, f"{f['size_mb']} MB")
                 if f["error"]:
-                    meta_parts.append(f":red[{f['error']}]")
-                st.caption(" - ".join(meta_parts))
+                    parts.append(f":red[{f['error']}]")
+                st.caption(" -- ".join(parts))
 
-        # Info bar
         if st.session_state.dl_info:
             st.info(st.session_state.dl_info)
 
-    download_progress()
+    dl_progress()
 
 
-# ===== TAB 3: VERIFY FILES =====
+# ----- VERIFY -----
 
-with tab_verify:
-    st.markdown("## Verify Files")
-    st.caption("Scan downloaded files to check sizes against CDN HEAD requests "
-               "and validate MP4 structural integrity. Corrupt or missing files "
-               "can be re-downloaded.")
+with action_tab_verify:
+    st.markdown("### Verify Selected Broadcasts")
+    st.caption(f"Check {sel_count} broadcasts against files in: "
+               f"`{st.session_state.config.get('output_dir', './downloads')}`")
 
-    col1, col2, col3 = st.columns([2, 2, 4])
-    with col1:
-        ver_start = st.date_input("Start Date", value=date(2020, 1, 1), key="ver_start_input")
-    with col2:
-        ver_end = st.date_input("End Date", value=date.today(), key="ver_end_input")
-
-    col_btn, col_status = st.columns([2, 4])
-    with col_btn:
-        verify_btn = st.button("Scan & Verify", type="primary", key="verify_scan")
-    with col_status:
-        if st.session_state.verify_last_scan:
-            st.caption(f"Last scan: {st.session_state.verify_last_scan}")
-
-    if verify_btn:
-        with st.spinner("Scanning and verifying files..."):
+    if st.button("Scan & Verify", type="primary", key="verify_go"):
+        with st.spinner("Verifying files against CDN..."):
             session = st.session_state.auth.session()
             config = st.session_state.config
             output_dir = Path(config.get("output_dir", "./downloads"))
-
-            broadcasts = boxcast.fetch_broadcasts(
-                session, date_to_str(ver_start), date_to_str(ver_end)
-            )
-
             results = []
             summary = {"ok": 0, "mismatch": 0, "corrupt": 0, "missing": 0}
 
-            for bc in broadcasts:
-                name = bc.get("name", bc["id"])
-                bid = bc["id"]
-                venue = boxcast.detect_venue(bc, config)
+            for bc in selected:
+                venue = bc["_venue"]
                 found = boxcast.find_existing_file(output_dir, bc, venue, config)
 
                 if found:
                     local_size = found.stat().st_size
-                    local_mb = f"{local_size / 1048576:.2f} GB" if local_size > 1073741824 else f"{local_size / 1048576:.1f} MB"
-
-                    # CDN size check
+                    local_display = f"{local_size / 1073741824:.2f} GB" if local_size > 1073741824 else f"{local_size / 1048576:.0f} MB"
                     cdn_size = None
                     cdn_display = "--"
+                    mp4_ok = boxcast.mp4_is_valid(found)
+
                     try:
                         st.session_state.auth.refresh_session(session)
-                        detail = boxcast.get_broadcast_detail(session, bid)
+                        detail = boxcast.get_broadcast_detail(session, bc["id"])
                         rec_id = detail.get("recording_id")
                         if rec_id:
                             rec = boxcast.api_call("GET",
@@ -680,19 +646,18 @@ with tab_verify:
                             if dl_url:
                                 head = requests.head(dl_url, allow_redirects=True)
                                 cdn_size = int(head.headers.get("Content-Length", 0))
-                                cdn_display = f"{cdn_size / 1048576:.2f} GB" if cdn_size > 1073741824 else f"{cdn_size / 1048576:.1f} MB"
-                    except Exception:
+                                cdn_display = f"{cdn_size / 1073741824:.2f} GB" if cdn_size > 1073741824 else f"{cdn_size / 1048576:.0f} MB"
+                    except:
                         pass
 
-                    mp4_valid = boxcast.mp4_is_valid(found)
-
-                    if cdn_size and local_size == cdn_size and mp4_valid:
+                    if cdn_size and local_size == cdn_size and mp4_ok:
                         status = "OK"
                         summary["ok"] += 1
                     elif cdn_size and local_size != cdn_size:
-                        status = "MISMATCH"
+                        pct = int(local_size * 100 / cdn_size) if cdn_size else 0
+                        status = f"PARTIAL ({pct}%)"
                         summary["mismatch"] += 1
-                    elif not mp4_valid:
+                    elif not mp4_ok:
                         status = "CORRUPT"
                         summary["corrupt"] += 1
                     else:
@@ -700,171 +665,89 @@ with tab_verify:
                         summary["ok"] += 1
 
                     results.append({
-                        "Status": status,
-                        "File": found.name,
-                        "Local Size": local_mb,
-                        "CDN Size": cdn_display,
-                        "MP4 Valid": "Yes" if mp4_valid else "No",
-                        "broadcast": bc,
-                        "filepath": str(found),
+                        "Status": status, "File": found.name,
+                        "Local": local_display, "CDN": cdn_display,
+                        "MP4": "Yes" if mp4_ok else "No",
                     })
                 else:
                     summary["missing"] += 1
                     results.append({
                         "Status": "MISSING",
                         "File": boxcast.make_filename(bc, venue, config),
-                        "Local Size": "--",
-                        "CDN Size": "--",
-                        "MP4 Valid": "--",
-                        "broadcast": bc,
-                        "filepath": "",
+                        "Local": "--", "CDN": "--", "MP4": "--",
                     })
 
             st.session_state.verify_results = results
             st.session_state.verify_summary = summary
             st.session_state.verify_last_scan = datetime.now().strftime("%H:%M:%S")
 
-    # Display results
-    summary = st.session_state.verify_summary
     results = st.session_state.verify_results
+    summary = st.session_state.verify_summary
 
     if results:
-        # Summary badges
         c1, c2, c3, c4 = st.columns(4)
         c1.metric("Valid", summary["ok"])
-        c2.metric("Size Mismatch", summary["mismatch"])
+        c2.metric("Partial", summary["mismatch"])
         c3.metric("Corrupt", summary["corrupt"])
         c4.metric("Missing", summary["missing"])
 
-        # Results table
-        df = pd.DataFrame([{
-            "Status": r["Status"],
-            "File": r["File"],
-            "Local Size": r["Local Size"],
-            "CDN Size": r["CDN Size"],
-            "MP4 Valid": r["MP4 Valid"],
-        } for r in results])
+        vdf = pd.DataFrame(results)
 
-        def color_status(val):
-            if val == "OK":
-                return "color: #22C55E; font-weight: 600"
-            elif val == "MISMATCH":
-                return "color: #F59E0B; font-weight: 600"
-            elif val in ("CORRUPT", "MISSING"):
-                return "color: #DC2626; font-weight: 600"
+        def style_status(val):
+            if val == "OK": return "color: #22C55E; font-weight: 600"
+            if "PARTIAL" in str(val): return "color: #F59E0B; font-weight: 600"
+            if val in ("CORRUPT", "MISSING"): return "color: #DC2626; font-weight: 600"
             return ""
 
-        def color_mp4(val):
-            if val == "Yes":
-                return "color: #22C55E"
-            elif val == "No":
-                return "color: #DC2626; font-weight: 600"
+        def style_mp4(val):
+            if val == "Yes": return "color: #22C55E"
+            if val == "No": return "color: #DC2626; font-weight: 600"
             return ""
 
-        styled = df.style.map(color_status, subset=["Status"]).map(color_mp4, subset=["MP4 Valid"])
+        styled = vdf.style.map(style_status, subset=["Status"]).map(style_mp4, subset=["MP4"])
         st.dataframe(styled, use_container_width=True, hide_index=True)
 
-        # Fix button
-        bad_count = summary["mismatch"] + summary["corrupt"] + summary["missing"]
-        if bad_count > 0:
-            if st.button(f"Fix Corrupted Files ({bad_count} files)", key="verify_fix"):
-                st.warning("Fix functionality runs via CLI: "
-                           f"`python boxcast.py verify --start {date_to_str(ver_start)} "
-                           f"--end {date_to_str(ver_end)} --output {st.session_state.config.get('output_dir', './downloads')} --fix`")
+        bad = summary["mismatch"] + summary["corrupt"] + summary["missing"]
+        if bad > 0:
+            st.warning(f"{bad} file(s) need attention. Re-run download on the affected broadcasts to fix.")
 
 
-# ===== TAB 4: DELETE =====
+# ----- DELETE -----
 
-with tab_delete:
+with action_tab_delete:
     st.error("**Danger Zone** -- Deleted broadcasts cannot be recovered. "
              "This action is permanent and irreversible.")
 
-    st.markdown("## Delete Broadcasts")
-    st.caption("Select a date range to find broadcasts for deletion. "
-               "You will be asked to confirm before any data is permanently "
-               "removed from BoxCast.")
+    st.markdown(f"### Delete {sel_count} Selected Broadcasts")
+    st.caption("Deleting removes broadcasts from BoxCast permanently. "
+               "Local downloaded files are not affected.")
 
-    col1, col2, col3 = st.columns([2, 2, 3])
-    with col1:
-        del_start = st.date_input("Start Date", value=date(2020, 1, 1), key="del_start_input")
-    with col2:
-        del_end = st.date_input("End Date", value=date.today(), key="del_end_input")
-    with col3:
-        st.markdown("<br>", unsafe_allow_html=True)
-        find_btn = st.button("Find Broadcasts", key="del_find")
+    if selected:
+        with st.expander(f"Review {sel_count} broadcasts to delete", expanded=False):
+            for bc in selected:
+                st.text(f"  {bc['_date']}  {bc['_venue']:8s}  {bc['_name']}")
 
-    if find_btn:
-        with st.spinner("Fetching broadcasts..."):
-            session = st.session_state.session
-            config = st.session_state.config
-            broadcasts = boxcast.fetch_broadcasts(
-                session, date_to_str(del_start), date_to_str(del_end)
-            )
-            for bc in broadcasts:
-                bc["_venue"] = boxcast.detect_venue(bc, config)
-                bc["_date"] = (bc.get("starts_at", "") or "")[:10]
-                dur = bc.get("recording_duration_seconds", 0) or 0
-                bc["_duration"] = format_duration(dur)
-            st.session_state.del_broadcasts = broadcasts
-            st.session_state.del_fetched = True
-            st.session_state.del_results = []
+        confirm = st.text_input("Type DELETE to confirm", key="del_confirm",
+                                placeholder="Type DELETE to confirm")
 
-    del_broadcasts = st.session_state.del_broadcasts
+        delete_ok = confirm == "DELETE"
+        if st.button(f"Permanently Delete {sel_count} Broadcasts",
+                     type="primary", disabled=not delete_ok, key="del_go"):
+            session = st.session_state.auth.session()
+            progress = st.progress(0)
+            results = []
+            for i, bc in enumerate(selected):
+                try:
+                    st.session_state.auth.refresh_session(session)
+                    boxcast.delete_broadcast(session, bc["id"])
+                    results.append({"name": bc["_name"], "status": "deleted"})
+                except Exception as e:
+                    results.append({"name": bc["_name"], "status": f"failed: {e}"})
+                progress.progress((i + 1) / len(selected))
+            st.session_state.del_results = results
 
-    if st.session_state.del_fetched and del_broadcasts:
-        count = len(del_broadcasts)
-        st.warning(f"**{count} broadcasts found in selected range**\n\n"
-                   "Deleting these broadcasts will permanently remove them from "
-                   "your BoxCast account. Local downloaded files will not be affected.")
-
-        # Broadcast checklist
-        selected = []
-        for bc in del_broadcasts:
-            label = f"{bc['_date']} - {bc.get('name', bc['id'])} - {bc['_venue']} - {bc['_duration']}"
-            checked = st.checkbox(label, value=True, key=f"del_check_{bc['id']}")
-            if checked:
-                selected.append(bc)
-
-        st.divider()
-
-        # Confirmation
-        st.markdown("### Confirm Deletion")
-        st.caption("To confirm, type DELETE in the field below:")
-
-        col_input, col_btn = st.columns([2, 2])
-        with col_input:
-            confirm_text = st.text_input("Type DELETE to confirm", key="del_confirm_text",
-                                         label_visibility="collapsed",
-                                         placeholder="Type DELETE to confirm")
-        with col_btn:
-            delete_enabled = confirm_text == "DELETE" and len(selected) > 0
-            if st.button(f"Permanently Delete {len(selected)} Broadcasts",
-                         type="primary", disabled=not delete_enabled, key="del_execute"):
-                session = st.session_state.session
-                progress = st.progress(0)
-                results = []
-                for i, bc in enumerate(selected):
-                    try:
-                        st.session_state.auth.refresh_session(session)
-                        boxcast.delete_broadcast(session, bc["id"])
-                        results.append({"name": bc.get("name", bc["id"]),
-                                        "status": "deleted"})
-                    except Exception as e:
-                        results.append({"name": bc.get("name", bc["id"]),
-                                        "status": f"failed: {e}"})
-                    progress.progress((i + 1) / len(selected))
-
-                st.session_state.del_results = results
-                st.session_state.del_broadcasts = []
-                st.session_state.del_fetched = False
-
-        # Show results
-        if st.session_state.del_results:
-            for r in st.session_state.del_results:
-                if r["status"] == "deleted":
-                    st.success(f"Deleted: {r['name']}")
-                else:
-                    st.error(f"Failed: {r['name']} - {r['status']}")
-
-    elif st.session_state.del_fetched:
-        st.info("No broadcasts found in that date range.")
+        for r in st.session_state.del_results:
+            if r["status"] == "deleted":
+                st.success(f"Deleted: {r['name']}")
+            else:
+                st.error(f"Failed: {r['name']} -- {r['status']}")
