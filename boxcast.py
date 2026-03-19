@@ -972,37 +972,64 @@ def cmd_verify(args, auth, config):
     missing = []
     suspicious = []
 
-    for bc in broadcasts:
+    for i, bc in enumerate(broadcasts, 1):
         name = bc.get("name", bc["id"])
+        bid = bc["id"]
         d = bc.get("starts_at", "")[:10]
         venue = detect_venue(bc, config)
         found = find_existing_file(output_dir, bc, venue, config)
         expected_name = make_filename(bc, venue, config)
-        duration_sec = bc.get("recording_duration_seconds", 0) or 0
-        duration_min = duration_sec / 60 if duration_sec else 0
 
         if found:
-            size_mb = found.stat().st_size / 1_048_576
+            local_size = found.stat().st_size
+            size_mb = local_size / 1_048_576
 
-            # Check 1: File too small for duration (likely empty/corrupt)
-            if duration_min > 0 and size_mb < (duration_min * 0.3):
-                suspicious.append((bc, venue, found, d, name, size_mb, duration_min))
-                log(f"  SUSPECT  {found.name}  ({size_mb:.1f} MB for {duration_min:.0f} min - too small)  {name}")
+            # Get expected size from CDN via HEAD request
+            verified = False
+            try:
+                auth.refresh_session(session)
+                detail = get_broadcast_detail(session, bid)
+                recording_id = detail.get("recording_id")
+                if recording_id:
+                    rec = api_call("GET",
+                                   f"{API_BASE}/account/recordings/{recording_id}",
+                                   session=session).json()
+                    download_url = rec.get("download_url", "")
+                    if download_url:
+                        head = requests.head(download_url, allow_redirects=True)
+                        expected_size = int(head.headers.get("Content-Length", 0))
+                        if expected_size > 0:
+                            if local_size == expected_size:
+                                ok.append((bc, venue, found, d, name, size_mb))
+                                log(f"  [{i}/{total}] OK       {found.name}  "
+                                    f"({size_mb:.1f} MB - size verified)  {name}")
+                                verified = True
+                            else:
+                                diff_mb = (expected_size - local_size) / 1_048_576
+                                pct = local_size * 100 // expected_size
+                                suspicious.append((bc, venue, found, d, name, size_mb, 0))
+                                log(f"  [{i}/{total}] PARTIAL  {found.name}  "
+                                    f"({size_mb:.1f}/{expected_size/1048576:.1f} MB, "
+                                    f"{pct}% complete)  {name}")
+                                verified = True
+            except Exception:
+                pass  # Fall through to heuristic checks
 
-            # Check 2: MP4 missing moov atom (truncated download)
-            elif not mp4_is_valid(found):
-                suspicious.append((bc, venue, found, d, name, size_mb, duration_min))
-                log(f"  SUSPECT  {found.name}  ({size_mb:.1f} MB - truncated, no moov atom)  {name}")
-
-            else:
-                ok.append((bc, venue, found, d, name, size_mb))
-                log(f"  OK       {found.name}  ({size_mb:.1f} MB)  {name}")
+            if not verified:
+                # Fallback: moov atom check
+                if not mp4_is_valid(found):
+                    suspicious.append((bc, venue, found, d, name, size_mb, 0))
+                    log(f"  [{i}/{total}] SUSPECT  {found.name}  "
+                        f"({size_mb:.1f} MB - no moov atom)  {name}")
+                else:
+                    ok.append((bc, venue, found, d, name, size_mb))
+                    log(f"  [{i}/{total}] OK       {found.name}  "
+                        f"({size_mb:.1f} MB - moov ok, size unverified)  {name}")
         else:
-            # For --fix, we need a target filepath
             taken = set()
             target = resolve_filepath(output_dir, bc, venue, taken, config)
             missing.append((bc, venue, target, d, name))
-            log(f"  MISSING  {expected_name}  {name}")
+            log(f"  [{i}/{total}] MISSING  {expected_name}  {name}")
 
     # Summary
     log(f"\n{'='*50}")
