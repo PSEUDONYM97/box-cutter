@@ -912,6 +912,26 @@ def mp4_is_valid(filepath):
         return False
 
 
+def find_existing_file(output_dir, broadcast, venue, config):
+    """Find the file on disk for a broadcast, checking base name and -N variants."""
+    base = make_filename(broadcast, venue, config)
+    stem = base.rsplit(".", 1)[0]
+    filepath = output_dir / base
+
+    if filepath.exists():
+        return filepath
+
+    # Check collision variants: -2, -3, etc.
+    counter = 2
+    while counter <= 20:
+        candidate = output_dir / f"{stem}-{counter}.mp4"
+        if candidate.exists():
+            return candidate
+        counter += 1
+
+    return None
+
+
 def cmd_verify(args, auth, config):
     """Check that all broadcasts in a date range have been downloaded."""
     start, end = prompt_date_range(args)
@@ -928,43 +948,41 @@ def cmd_verify(args, auth, config):
     log(f"Found {total} broadcast(s)")
     log(f"Checking: {output_dir.resolve()}\n")
 
-    # Build a set of all files in the output directory for fast lookup
-    existing_files = {f.name: f for f in output_dir.iterdir() if f.suffix == ".mp4"}
-
     ok = []
     missing = []
     suspicious = []
-
-    # Pre-assign filenames the same way download does, so we match correctly
-    taken_paths = set()
 
     for bc in broadcasts:
         name = bc.get("name", bc["id"])
         d = bc.get("starts_at", "")[:10]
         venue = detect_venue(bc, config)
-        expected = resolve_filepath(output_dir, bc, venue, taken_paths, config)
+        found = find_existing_file(output_dir, bc, venue, config)
+        expected_name = make_filename(bc, venue, config)
         duration_sec = bc.get("recording_duration_seconds", 0) or 0
         duration_min = duration_sec / 60 if duration_sec else 0
 
-        if expected.exists():
-            size_mb = expected.stat().st_size / 1_048_576
+        if found:
+            size_mb = found.stat().st_size / 1_048_576
 
             # Check 1: File too small for duration (likely empty/corrupt)
             if duration_min > 0 and size_mb < (duration_min * 0.3):
-                suspicious.append((bc, venue, expected, d, name, size_mb, duration_min))
-                log(f"  SUSPECT  {expected.name}  ({size_mb:.1f} MB for {duration_min:.0f} min - too small)  {name}")
+                suspicious.append((bc, venue, found, d, name, size_mb, duration_min))
+                log(f"  SUSPECT  {found.name}  ({size_mb:.1f} MB for {duration_min:.0f} min - too small)  {name}")
 
             # Check 2: MP4 missing moov atom (truncated download)
-            elif not mp4_is_valid(expected):
-                suspicious.append((bc, venue, expected, d, name, size_mb, duration_min))
-                log(f"  SUSPECT  {expected.name}  ({size_mb:.1f} MB - truncated, no moov atom)  {name}")
+            elif not mp4_is_valid(found):
+                suspicious.append((bc, venue, found, d, name, size_mb, duration_min))
+                log(f"  SUSPECT  {found.name}  ({size_mb:.1f} MB - truncated, no moov atom)  {name}")
 
             else:
-                ok.append((bc, venue, expected, d, name, size_mb))
-                log(f"  OK       {expected.name}  ({size_mb:.1f} MB)  {name}")
+                ok.append((bc, venue, found, d, name, size_mb))
+                log(f"  OK       {found.name}  ({size_mb:.1f} MB)  {name}")
         else:
-            missing.append((bc, venue, expected, d, name))
-            log(f"  MISSING  {expected.name}  {name}")
+            # For --fix, we need a target filepath
+            taken = set()
+            target = resolve_filepath(output_dir, bc, venue, taken, config)
+            missing.append((bc, venue, target, d, name))
+            log(f"  MISSING  {expected_name}  {name}")
 
     # Summary
     log(f"\n{'='*50}")
