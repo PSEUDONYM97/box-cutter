@@ -826,6 +826,41 @@ def cmd_details(args, auth, config):
     log(f"\nDetails saved ({len(details)} broadcasts): {report_path.resolve()}")
 
 
+def mp4_is_valid(filepath):
+    """Check if an MP4 file has a valid moov atom (not truncated).
+    A fully-written MP4 contains a 'moov' box. If the download was
+    cut short, this box is typically missing or incomplete."""
+    import struct
+    try:
+        with open(filepath, "rb") as f:
+            # Walk the top-level MP4 boxes
+            while True:
+                header = f.read(8)
+                if len(header) < 8:
+                    break
+                box_size, box_type = struct.unpack(">I4s", header)
+                box_type = box_type.decode("ascii", errors="replace")
+
+                if box_type == "moov":
+                    return True
+
+                if box_size == 0:
+                    # box extends to end of file
+                    break
+                if box_size == 1:
+                    # 64-bit extended size
+                    ext = f.read(8)
+                    if len(ext) < 8:
+                        break
+                    box_size = struct.unpack(">Q", ext)[0]
+                    f.seek(box_size - 16, 1)
+                else:
+                    f.seek(box_size - 8, 1)
+        return False
+    except Exception:
+        return False
+
+
 def cmd_verify(args, auth, config):
     """Check that all broadcasts in a date range have been downloaded."""
     start, end = prompt_date_range(args)
@@ -863,11 +898,16 @@ def cmd_verify(args, auth, config):
         if expected.exists():
             size_mb = expected.stat().st_size / 1_048_576
 
-            # Heuristic: 720p video is roughly 1-2 MB/min.
-            # Flag anything under 0.3 MB/min as likely partial/corrupt.
+            # Check 1: File too small for duration (likely empty/corrupt)
             if duration_min > 0 and size_mb < (duration_min * 0.3):
                 suspicious.append((bc, venue, expected, d, name, size_mb, duration_min))
-                log(f"  SUSPECT  {expected.name}  ({size_mb:.1f} MB for {duration_min:.0f} min)  {name}")
+                log(f"  SUSPECT  {expected.name}  ({size_mb:.1f} MB for {duration_min:.0f} min - too small)  {name}")
+
+            # Check 2: MP4 missing moov atom (truncated download)
+            elif not mp4_is_valid(expected):
+                suspicious.append((bc, venue, expected, d, name, size_mb, duration_min))
+                log(f"  SUSPECT  {expected.name}  ({size_mb:.1f} MB - truncated, no moov atom)  {name}")
+
             else:
                 ok.append((bc, venue, expected, d, name, size_mb))
                 log(f"  OK       {expected.name}  ({size_mb:.1f} MB)  {name}")
@@ -893,8 +933,9 @@ def cmd_verify(args, auth, config):
         log(f"\nRun with --fix to re-download {len(needs_fix)} file(s)")
         return
 
-    # Fix mode: delete suspicious files and re-download missing + suspicious
-    log(f"\nFixing {len(needs_fix)} file(s)...\n")
+    # Fix mode: re-download missing + suspicious, up to 3 attempts each
+    max_attempts = 3
+    log(f"\nFixing {len(needs_fix)} file(s) (up to {max_attempts} attempts each)...\n")
 
     report_rows = []
     fixed = 0
@@ -902,56 +943,74 @@ def cmd_verify(args, auth, config):
 
     for bc, venue, filepath, d, name in needs_fix:
         bid = bc["id"]
+        succeeded = False
 
-        # Remove partial file if it exists
-        if filepath.exists():
-            log(f"  Removing partial: {filepath.name}")
-            filepath.unlink()
+        for attempt in range(1, max_attempts + 1):
+            # Remove partial/corrupt file if it exists
+            if filepath.exists():
+                if attempt == 1:
+                    log(f"  Removing bad file: {filepath.name}")
+                filepath.unlink()
 
-        try:
-            auth.refresh_session(session)
+            try:
+                auth.refresh_session(session)
 
-            detail = get_broadcast_detail(session, bid)
-            recording_id = detail.get("recording_id")
+                detail = get_broadcast_detail(session, bid)
+                recording_id = detail.get("recording_id")
 
-            if not recording_id:
-                log(f"  {name}: no recording available, skipping")
-                report_rows.append([name, d, venue, "no_recording", "", "", ""])
-                continue
+                if not recording_id:
+                    log(f"  {name}: no recording available, skipping")
+                    report_rows.append([name, d, venue, "no_recording", "", "", ""])
+                    succeeded = True  # not a retry-able problem
+                    break
 
-            download_url = check_existing_download(session, recording_id)
+                download_url = check_existing_download(session, recording_id)
 
-            if not download_url:
-                log(f"  {name}: triggering export...")
-                trigger_export(session, recording_id)
-                download_url = poll_until_ready(
-                    session, recording_id,
-                    args.timeout, args.poll_interval,
-                    label=filepath.stem
-                )
+                if not download_url:
+                    log(f"  {name}: triggering export...")
+                    trigger_export(session, recording_id)
+                    download_url = poll_until_ready(
+                        session, recording_id,
+                        args.timeout, args.poll_interval,
+                        label=filepath.stem
+                    )
 
-            if not download_url:
-                raise RuntimeError("No download URL")
+                if not download_url:
+                    raise RuntimeError("No download URL")
 
-            log(f"  {name} -> {filepath.name}")
-            download_file(download_url, filepath, label=filepath.stem)
-            size_mb = filepath.stat().st_size / 1_048_576
-            log(f"    Saved ({size_mb:.1f} MB)")
-            report_rows.append([name, d, venue, "fixed", filepath.name,
-                                f"{size_mb:.1f}", ""])
-            fixed += 1
+                log(f"  {name} -> {filepath.name} (attempt {attempt})")
+                download_file(download_url, filepath, label=filepath.stem)
 
-        except KeyboardInterrupt:
-            log("\n\nInterrupted. Run verify --fix again to continue.")
-            sys.exit(1)
-        except Exception as e:
-            log(f"  {name}: FAILED - {e}")
-            report_rows.append([name, d, venue, "failed", "", "", str(e)])
+                # Validate the download
+                if not mp4_is_valid(filepath):
+                    raise RuntimeError("Downloaded file is truncated (no moov atom)")
+
+                size_mb = filepath.stat().st_size / 1_048_576
+                log(f"    Verified OK ({size_mb:.1f} MB)")
+                report_rows.append([name, d, venue, "fixed", filepath.name,
+                                    f"{size_mb:.1f}", ""])
+                fixed += 1
+                succeeded = True
+                break
+
+            except KeyboardInterrupt:
+                log("\n\nInterrupted. Run verify --fix again to continue.")
+                sys.exit(1)
+            except Exception as e:
+                log(f"    Attempt {attempt}/{max_attempts} failed: {e}")
+                if attempt < max_attempts:
+                    log(f"    Retrying...")
+                    time.sleep(3)
+
+        if not succeeded:
+            log(f"  GAVE UP: {name} (failed {max_attempts} attempts)")
+            report_rows.append([name, d, venue, "error", "", "",
+                                f"Failed after {max_attempts} attempts - grab manually"])
             failed += 1
 
     log(f"\n{'='*50}")
     log(f"  Fixed:  {fixed}")
-    log(f"  Failed: {failed}")
+    log(f"  Failed: {failed} {'(grab these manually)' if failed else ''}")
     log(f"{'='*50}")
 
     report_path = getattr(args, "report", None)
