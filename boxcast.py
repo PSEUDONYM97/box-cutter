@@ -38,8 +38,10 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 import requests
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, date
 from pathlib import Path
 
@@ -57,6 +59,7 @@ AUTH_URL = "https://auth.boxcast.com/oauth2/token"
 PAGE_SIZE = 50
 DEFAULT_POLL_INTERVAL = 5
 DEFAULT_TIMEOUT = 1800
+DEFAULT_WORKERS = 3
 MAX_RETRIES = 3
 RETRY_DELAY = 3
 
@@ -79,9 +82,13 @@ def setup_logging():
     logger.addHandler(fh)
 
 
+_print_lock = threading.Lock()
+
+
 def log(msg):
-    """Print to console and write to log file."""
-    print(msg)
+    """Print to console and write to log file. Thread-safe."""
+    with _print_lock:
+        print(msg)
     logger.info(msg)
 
 
@@ -651,97 +658,134 @@ def cmd_download(args, auth, config):
         f"{already_ready} already ready, {skipped} skipped")
 
     # =================================================================
-    # Phase 2: Download anything already ready
+    # Phase 2: Download anything already ready (parallel)
     # =================================================================
+
+    workers = args.workers
+    report_lock = threading.Lock()
+
+    def do_download(dl_name, dl_venue, dl_filepath, dl_url, dl_d):
+        """Download one file. Called from thread pool."""
+        try:
+            log(f"  Downloading: {dl_name} -> {dl_filepath.name}")
+            download_file(dl_url, dl_filepath, label=dl_filepath.stem)
+            size_mb = dl_filepath.stat().st_size / 1_048_576
+            log(f"    Saved: {dl_filepath.name} ({size_mb:.1f} MB)")
+            with report_lock:
+                report_rows.append([dl_name, dl_d, dl_venue, "downloaded",
+                                    dl_filepath.name, f"{size_mb:.1f}", ""])
+            return True
+        except Exception as e:
+            log(f"    FAILED: {dl_name}: {e}")
+            with report_lock:
+                report_rows.append([dl_name, dl_d, dl_venue, "failed", "", "", str(e)])
+            return False
 
     if ready:
-        log(f"\nPhase 2: Downloading {len(ready)} already-prepared files...\n")
+        log(f"\nPhase 2: Downloading {len(ready)} already-prepared files "
+            f"({workers} parallel)...\n")
 
-    for bc, venue, filepath, name, d, recording_id, download_url in ready:
-        try:
-            log(f"  {name} -> {filepath.name}")
-            download_file(download_url, filepath, label=filepath.stem)
-            size_mb = filepath.stat().st_size / 1_048_576
-            log(f"    Saved ({size_mb:.1f} MB)")
-            report_rows.append([name, d, venue, "downloaded", filepath.name,
-                                f"{size_mb:.1f}", ""])
-            success += 1
-        except KeyboardInterrupt:
-            log("\n\nInterrupted. Run again to resume.")
-            write_report(args.report, report_rows, append=not args.new_report)
-            sys.exit(1)
-        except Exception as e:
-            log(f"    FAILED: {e}")
-            report_rows.append([name, d, venue, "failed", "", "", str(e)])
-            failed += 1
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {}
+            for bc, venue, filepath, name, d, recording_id, download_url in ready:
+                f = pool.submit(do_download, name, venue, filepath, download_url, d)
+                futures[f] = name
+
+            for f in as_completed(futures):
+                if f.result():
+                    success += 1
+                else:
+                    failed += 1
 
     # =================================================================
-    # Phase 3: Poll all pending exports, download each as it becomes ready
+    # Phase 3: Poll pending exports, download each as ready (parallel)
     # =================================================================
 
     if pending:
-        log(f"\nPhase 3: Waiting for {len(pending)} exports to finish...\n")
+        log(f"\nPhase 3: Waiting for {len(pending)} exports, "
+            f"downloading as ready ({workers} parallel)...\n")
 
     start_time = time.time()
 
-    while pending and (time.time() - start_time) < args.timeout:
-        still_pending = []
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        active_downloads = {}  # future -> name
 
-        for bc, venue, filepath, name, d, recording_id in pending:
-            try:
-                auth.refresh_session(session)
-                resp = api_call("GET",
-                                f"{API_BASE}/account/recordings/{recording_id}",
-                                session=session)
-                data = resp.json()
-                status = data.get("download_status", "")
+        while (pending or active_downloads) and \
+              (time.time() - start_time) < args.timeout:
+            still_pending = []
 
-                if status == "ready":
-                    download_url = data.get("download_url", "")
-                    if download_url:
-                        log(f"  READY: {name} -> {filepath.name}")
-                        download_file(download_url, filepath, label=filepath.stem)
-                        size_mb = filepath.stat().st_size / 1_048_576
-                        log(f"    Saved ({size_mb:.1f} MB)")
-                        report_rows.append([name, d, venue, "downloaded",
-                                            filepath.name, f"{size_mb:.1f}", ""])
-                        success += 1
-                    else:
-                        log(f"  READY but no URL: {name}")
-                        report_rows.append([name, d, venue, "failed", "", "",
-                                            "No download URL"])
+            # Poll all pending exports
+            for bc, venue, filepath, name, d, recording_id in pending:
+                try:
+                    auth.refresh_session(session)
+                    resp = api_call("GET",
+                                    f"{API_BASE}/account/recordings/{recording_id}",
+                                    session=session)
+                    data = resp.json()
+                    status = data.get("download_status", "")
+
+                    if status == "ready":
+                        download_url = data.get("download_url", "")
+                        if download_url:
+                            # Submit download to thread pool
+                            f = pool.submit(do_download, name, venue,
+                                            filepath, download_url, d)
+                            active_downloads[f] = name
+                        else:
+                            log(f"  READY but no URL: {name}")
+                            with report_lock:
+                                report_rows.append([name, d, venue, "failed",
+                                                    "", "", "No download URL"])
+                            failed += 1
+
+                    elif status == "failed":
+                        log(f"  EXPORT FAILED: {name}")
+                        with report_lock:
+                            report_rows.append([name, d, venue, "failed", "", "",
+                                                "BoxCast export failed"])
                         failed += 1
 
-                elif status == "failed":
-                    log(f"  EXPORT FAILED: {name}")
-                    report_rows.append([name, d, venue, "failed", "", "",
-                                        "BoxCast export failed"])
+                    else:
+                        progress = status
+                        if ":" in status:
+                            progress = f"processing ({status.split(':')[1]}%)"
+                        log(f"    {name}: {progress}")
+                        still_pending.append((bc, venue, filepath, name, d,
+                                              recording_id))
+
+                except KeyboardInterrupt:
+                    log("\n\nInterrupted. Run again to resume.")
+                    write_report(args.report, report_rows,
+                                 append=not args.new_report)
+                    sys.exit(1)
+                except Exception as e:
+                    log(f"  ERROR polling {name}: {e}")
+                    with report_lock:
+                        report_rows.append([name, d, venue, "failed", "", "",
+                                            str(e)])
                     failed += 1
 
+            # Collect finished downloads
+            done_futures = [f for f in active_downloads if f.done()]
+            for f in done_futures:
+                if f.result():
+                    success += 1
                 else:
-                    # Still processing - show per-broadcast status
-                    progress = status
-                    if ":" in status:
-                        progress = f"processing ({status.split(':')[1]}%)"
-                    log(f"    {name}: {progress}")
-                    still_pending.append((bc, venue, filepath, name, d, recording_id))
+                    failed += 1
+                del active_downloads[f]
 
-            except KeyboardInterrupt:
-                log("\n\nInterrupted. Run again to resume.")
-                write_report(args.report, report_rows, append=not args.new_report)
-                sys.exit(1)
-            except Exception as e:
-                log(f"  ERROR polling {name}: {e}")
-                report_rows.append([name, d, venue, "failed", "", "", str(e)])
-                failed += 1
+            pending = still_pending
 
-        pending = still_pending
-
-        if pending:
-            elapsed = int(time.time() - start_time)
-            log(f"  --- {len(pending)} pending, {success} downloaded, "
-                f"{elapsed}s elapsed ---")
-            time.sleep(args.poll_interval)
+            if pending or active_downloads:
+                elapsed = int(time.time() - start_time)
+                parts = []
+                if pending:
+                    parts.append(f"{len(pending)} exporting")
+                if active_downloads:
+                    parts.append(f"{len(active_downloads)} downloading")
+                log(f"  --- {', '.join(parts)}, {success} done, "
+                    f"{elapsed}s elapsed ---")
+                time.sleep(args.poll_interval)
 
     # Handle timeouts
     for bc, venue, filepath, name, d, recording_id in pending:
@@ -1150,6 +1194,8 @@ def main():
                        help="Preview what would be downloaded")
     p_dl.add_argument("--new-report", action="store_true",
                        help="Start a fresh report instead of appending to existing")
+    p_dl.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
+                       help=f"Parallel downloads (default: {DEFAULT_WORKERS})")
     p_dl.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL,
                        help=f"Seconds between status checks (default: {DEFAULT_POLL_INTERVAL})")
     p_dl.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
