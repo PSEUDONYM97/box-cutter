@@ -37,6 +37,7 @@ import csv
 import json
 import logging
 import os
+import signal
 import sys
 import threading
 import time
@@ -44,6 +45,21 @@ import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, date
 from pathlib import Path
+
+# Global shutdown flag - threads check this to stop cleanly
+_shutdown = threading.Event()
+
+
+def _handle_sigint(sig, frame):
+    """Handle Ctrl+C by setting shutdown flag and exiting."""
+    print("\n\n  Ctrl+C detected. Shutting down...")
+    _shutdown.set()
+    # Give threads a moment to notice, then force exit
+    time.sleep(1)
+    sys.exit(1)
+
+
+signal.signal(signal.SIGINT, _handle_sigint)
 
 try:
     from tqdm import tqdm
@@ -322,7 +338,7 @@ def delete_broadcast(session, broadcast_id):
 # ---------------------------------------------------------------------------
 
 def download_file(url, filepath, label=""):
-    """Download a file from URL with progress display."""
+    """Download a file from URL with progress display. Checks shutdown flag."""
     resp = requests.get(url, stream=True)
     resp.raise_for_status()
     total = int(resp.headers.get("content-length", 0))
@@ -333,11 +349,15 @@ def download_file(url, filepath, label=""):
                   desc=f"    {label}", leave=False) as pbar:
             with open(filepath, "wb") as f:
                 for chunk in resp.iter_content(chunk_size=65536):
+                    if _shutdown.is_set():
+                        raise RuntimeError("Shutdown requested")
                     f.write(chunk)
                     pbar.update(len(chunk))
     else:
         with open(filepath, "wb") as f:
             for chunk in resp.iter_content(chunk_size=65536):
+                if _shutdown.is_set():
+                    raise RuntimeError("Shutdown requested")
                 f.write(chunk)
                 downloaded += len(chunk)
                 if total:
