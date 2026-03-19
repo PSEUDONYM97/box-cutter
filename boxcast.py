@@ -57,7 +57,12 @@ def _handle_sigint(sig, frame):
     os._exit(1)  # Hard kill - doesn't wait for threads
 
 
-signal.signal(signal.SIGINT, _handle_sigint)
+# Only register signal handler when running as main script (not imported by Streamlit)
+if threading.current_thread() is threading.main_thread():
+    try:
+        signal.signal(signal.SIGINT, _handle_sigint)
+    except ValueError:
+        pass  # Not in main thread (e.g., imported by Streamlit)
 
 try:
     from tqdm import tqdm

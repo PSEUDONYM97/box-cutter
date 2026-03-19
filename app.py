@@ -4,7 +4,6 @@ Wraps the boxcast.py backend with an interactive browser interface.
 """
 
 import streamlit as st
-import signal
 import threading
 import time
 import requests
@@ -14,11 +13,7 @@ from pathlib import Path
 import io
 import os
 
-# Preserve Streamlit's signal handler before importing boxcast
-# (boxcast.py registers os._exit on SIGINT at module level)
-_original_sigint = signal.getsignal(signal.SIGINT)
 import boxcast
-signal.signal(signal.SIGINT, _original_sigint)
 
 # ---------------------------------------------------------------------------
 # Page config
