@@ -59,7 +59,7 @@ AUTH_URL = "https://auth.boxcast.com/oauth2/token"
 PAGE_SIZE = 50
 DEFAULT_POLL_INTERVAL = 5
 DEFAULT_TIMEOUT = 1800
-DEFAULT_WORKERS = 3
+DEFAULT_WORKERS = 0  # 0 = auto (scales to file count, max 5)
 MAX_RETRIES = 3
 RETRY_DELAY = 3
 
@@ -661,7 +661,14 @@ def cmd_download(args, auth, config):
     # Phase 2: Download anything already ready (parallel)
     # =================================================================
 
-    workers = args.workers
+    # Auto-scale workers: cap at file count, max 5
+    downloadable = len(ready) + len(pending)
+    if args.workers == 0:
+        workers = min(downloadable, 5) if downloadable > 0 else 1
+    else:
+        workers = args.workers
+    log(f"Download workers: {workers}")
+
     report_lock = threading.Lock()
 
     def do_download(dl_name, dl_venue, dl_filepath, dl_url, dl_d):
@@ -1195,7 +1202,7 @@ def main():
     p_dl.add_argument("--new-report", action="store_true",
                        help="Start a fresh report instead of appending to existing")
     p_dl.add_argument("--workers", type=int, default=DEFAULT_WORKERS,
-                       help=f"Parallel downloads (default: {DEFAULT_WORKERS})")
+                       help="Parallel downloads (default: auto, max 5)")
     p_dl.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL,
                        help=f"Seconds between status checks (default: {DEFAULT_POLL_INTERVAL})")
     p_dl.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
