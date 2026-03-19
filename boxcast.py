@@ -51,12 +51,10 @@ _shutdown = threading.Event()
 
 
 def _handle_sigint(sig, frame):
-    """Handle Ctrl+C by setting shutdown flag and exiting."""
-    print("\n\n  Ctrl+C detected. Shutting down...")
+    """Handle Ctrl+C by force-killing the process."""
+    print("\n\n  Ctrl+C detected. Killing process.")
     _shutdown.set()
-    # Give threads a moment to notice, then force exit
-    time.sleep(1)
-    sys.exit(1)
+    os._exit(1)  # Hard kill - doesn't wait for threads
 
 
 signal.signal(signal.SIGINT, _handle_sigint)
