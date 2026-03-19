@@ -826,6 +826,139 @@ def cmd_details(args, auth, config):
     log(f"\nDetails saved ({len(details)} broadcasts): {report_path.resolve()}")
 
 
+def cmd_verify(args, auth, config):
+    """Check that all broadcasts in a date range have been downloaded."""
+    start, end = prompt_date_range(args)
+    session = auth.session()
+    output_dir = Path(args.output)
+
+    if not output_dir.exists():
+        log(f"ERROR: Directory does not exist: {output_dir}")
+        return
+
+    log(f"\nFetching broadcasts from {start} to {end}...")
+    broadcasts = fetch_broadcasts(session, start, end)
+    total = len(broadcasts)
+    log(f"Found {total} broadcast(s)")
+    log(f"Checking: {output_dir.resolve()}\n")
+
+    # Build a set of all files in the output directory for fast lookup
+    existing_files = {f.name: f for f in output_dir.iterdir() if f.suffix == ".mp4"}
+
+    ok = []
+    missing = []
+    suspicious = []
+
+    # Pre-assign filenames the same way download does, so we match correctly
+    taken_paths = set()
+
+    for bc in broadcasts:
+        name = bc.get("name", bc["id"])
+        d = bc.get("starts_at", "")[:10]
+        venue = detect_venue(bc, config)
+        expected = resolve_filepath(output_dir, bc, venue, taken_paths, config)
+        duration_sec = bc.get("recording_duration_seconds", 0) or 0
+        duration_min = duration_sec / 60 if duration_sec else 0
+
+        if expected.exists():
+            size_mb = expected.stat().st_size / 1_048_576
+
+            # Heuristic: 720p video is roughly 1-2 MB/min.
+            # Flag anything under 0.3 MB/min as likely partial/corrupt.
+            if duration_min > 0 and size_mb < (duration_min * 0.3):
+                suspicious.append((bc, venue, expected, d, name, size_mb, duration_min))
+                log(f"  SUSPECT  {expected.name}  ({size_mb:.1f} MB for {duration_min:.0f} min)  {name}")
+            else:
+                ok.append((bc, venue, expected, d, name, size_mb))
+                log(f"  OK       {expected.name}  ({size_mb:.1f} MB)  {name}")
+        else:
+            missing.append((bc, venue, expected, d, name))
+            log(f"  MISSING  {expected.name}  {name}")
+
+    # Summary
+    log(f"\n{'='*50}")
+    log(f"  OK:         {len(ok)}")
+    log(f"  Missing:    {len(missing)}")
+    log(f"  Suspicious: {len(suspicious)}")
+    log(f"  Total:      {total}")
+    log(f"{'='*50}")
+
+    needs_fix = missing + [(bc, v, fp, d, n) for bc, v, fp, d, n, _, _ in suspicious]
+
+    if not needs_fix:
+        log("\nAll broadcasts accounted for.")
+        return
+
+    if not args.fix:
+        log(f"\nRun with --fix to re-download {len(needs_fix)} file(s)")
+        return
+
+    # Fix mode: delete suspicious files and re-download missing + suspicious
+    log(f"\nFixing {len(needs_fix)} file(s)...\n")
+
+    report_rows = []
+    fixed = 0
+    failed = 0
+
+    for bc, venue, filepath, d, name in needs_fix:
+        bid = bc["id"]
+
+        # Remove partial file if it exists
+        if filepath.exists():
+            log(f"  Removing partial: {filepath.name}")
+            filepath.unlink()
+
+        try:
+            auth.refresh_session(session)
+
+            detail = get_broadcast_detail(session, bid)
+            recording_id = detail.get("recording_id")
+
+            if not recording_id:
+                log(f"  {name}: no recording available, skipping")
+                report_rows.append([name, d, venue, "no_recording", "", "", ""])
+                continue
+
+            download_url = check_existing_download(session, recording_id)
+
+            if not download_url:
+                log(f"  {name}: triggering export...")
+                trigger_export(session, recording_id)
+                download_url = poll_until_ready(
+                    session, recording_id,
+                    args.timeout, args.poll_interval,
+                    label=filepath.stem
+                )
+
+            if not download_url:
+                raise RuntimeError("No download URL")
+
+            log(f"  {name} -> {filepath.name}")
+            download_file(download_url, filepath, label=filepath.stem)
+            size_mb = filepath.stat().st_size / 1_048_576
+            log(f"    Saved ({size_mb:.1f} MB)")
+            report_rows.append([name, d, venue, "fixed", filepath.name,
+                                f"{size_mb:.1f}", ""])
+            fixed += 1
+
+        except KeyboardInterrupt:
+            log("\n\nInterrupted. Run verify --fix again to continue.")
+            sys.exit(1)
+        except Exception as e:
+            log(f"  {name}: FAILED - {e}")
+            report_rows.append([name, d, venue, "failed", "", "", str(e)])
+            failed += 1
+
+    log(f"\n{'='*50}")
+    log(f"  Fixed:  {fixed}")
+    log(f"  Failed: {failed}")
+    log(f"{'='*50}")
+
+    report_path = getattr(args, "report", None)
+    if report_path:
+        write_report(report_path, report_rows, append=True)
+
+
 def cmd_delete(args, auth, config):
     """Delete broadcasts from BoxCast. Always shows the full list first."""
     start, end = prompt_date_range(args)
@@ -963,6 +1096,22 @@ def main():
     p_dl.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
                        help=f"Max wait per recording in seconds (default: {DEFAULT_TIMEOUT})")
 
+    # -- verify --
+    p_ver = sub.add_parser("verify",
+                           help="Check that all broadcasts have been downloaded")
+    p_ver.add_argument("--start", help="Start date YYYY-MM-DD")
+    p_ver.add_argument("--end", help="End date YYYY-MM-DD")
+    p_ver.add_argument("--output", default="./downloads",
+                        help="Directory to check for MP4 files")
+    p_ver.add_argument("--fix", action="store_true",
+                        help="Re-download missing or suspicious files")
+    p_ver.add_argument("--report",
+                        help="Save verify report to CSV")
+    p_ver.add_argument("--poll-interval", type=int, default=DEFAULT_POLL_INTERVAL,
+                        help=f"Seconds between status checks (default: {DEFAULT_POLL_INTERVAL})")
+    p_ver.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT,
+                        help=f"Max wait per recording in seconds (default: {DEFAULT_TIMEOUT})")
+
     # -- details --
     p_det = sub.add_parser("details",
                            help="Fetch full details for every broadcast and export to CSV")
@@ -1021,6 +1170,8 @@ def main():
         cmd_list(args, auth, config)
     elif args.command == "download":
         cmd_download(args, auth, config)
+    elif args.command == "verify":
+        cmd_verify(args, auth, config)
     elif args.command == "details":
         cmd_details(args, auth, config)
     elif args.command == "delete":
