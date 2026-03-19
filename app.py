@@ -360,62 +360,58 @@ action_tab_dl, action_tab_verify, action_tab_delete = st.tabs([
 
 with action_tab_dl:
     st.markdown("### Download Selected Broadcasts")
-    st.caption(f"Download {sel_count} broadcasts as MP4 to: "
-               f"`{st.session_state.config.get('output_dir', './downloads')}`")
+    output_dir = st.session_state.config.get("output_dir", "./downloads")
+    st.caption(f"Download {sel_count} broadcasts as MP4 to: `{output_dir}`")
 
     speed_labels = {"low": "Low (2 parallel)", "medium": "Medium (5 parallel)",
                     "max": "Max (10 parallel)"}
     dl_speed = st.selectbox("Download Speed", ["low", "medium", "max"],
                             index=1, format_func=lambda x: speed_labels[x], key="dl_speed")
 
-    def _download_worker(selected_bcs, speed, output_dir):
-        try:
-            auth = st.session_state.auth
-            session = auth.session()
-            config = st.session_state.config
-            workers = boxcast.SPEED_PROFILES.get(speed, 5)
-            total = len(selected_bcs)
-            st.session_state.dl_total = total
-            st.session_state.dl_completed = 0
+    if st.button(f"Download {sel_count} Broadcasts", type="primary",
+                 use_container_width=True, key="dl_go"):
 
-            output_path = Path(output_dir)
-            output_path.mkdir(parents=True, exist_ok=True)
-            taken = set()
-            files = []
-            for bc in selected_bcs:
-                venue = bc["_venue"]
-                filepath = boxcast.resolve_filepath(output_path, bc, venue, taken, config)
-                files.append({
-                    "name": bc["_name"],
-                    "filename": filepath.name,
-                    "filepath": str(filepath),
-                    "venue": venue,
-                    "date": bc["_date"],
-                    "duration": bc["_duration"],
-                    "status": "queued",
-                    "progress_pct": 0,
-                    "size_mb": "",
-                    "error": "",
-                    "broadcast": bc,
-                })
-            st.session_state.dl_files = files
+        auth = st.session_state.auth
+        session = auth.session()
+        config = st.session_state.config
+        workers = boxcast.SPEED_PROFILES.get(dl_speed, 5)
+        total = sel_count
 
-            # Phase 1: Trigger exports
-            st.session_state.dl_info = "Triggering exports..."
+        output_path = Path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
+
+        # Prepare file list
+        taken = set()
+        work = []
+        for bc in selected:
+            venue = bc["_venue"]
+            filepath = boxcast.resolve_filepath(output_path, bc, venue, taken, config)
+            work.append({"bc": bc, "venue": venue, "filepath": filepath,
+                         "name": bc["_name"], "date": bc["_date"]})
+
+        overall_bar = st.progress(0, text="Starting...")
+        status_area = st.empty()
+
+        completed = 0
+        skipped = 0
+        failed = 0
+        results = []
+
+        # Phase 1: Get recording IDs and trigger exports
+        with st.status("Phase 1: Triggering exports...", expanded=True) as phase1:
             pending = []
             ready = []
 
-            for i, f in enumerate(files):
-                if boxcast._shutdown.is_set():
-                    return
-                bc = f["broadcast"]
-                filepath = Path(f["filepath"])
+            for i, w in enumerate(work):
+                bc = w["bc"]
+                fp = w["filepath"]
+                name = w["name"]
 
-                if filepath.exists() and filepath.stat().st_size > 0:
-                    files[i]["status"] = "complete"
-                    files[i]["progress_pct"] = 100
-                    files[i]["size_mb"] = f"{filepath.stat().st_size / 1048576:.1f}"
-                    st.session_state.dl_completed += 1
+                if fp.exists() and fp.stat().st_size > 0:
+                    st.write(f"  {name} -- already exists, skipping")
+                    completed += 1
+                    skipped += 1
+                    results.append({"name": name, "status": "skipped"})
                     continue
 
                 try:
@@ -423,186 +419,138 @@ with action_tab_dl:
                     detail = boxcast.get_broadcast_detail(session, bc["id"])
                     rec_id = detail.get("recording_id")
                     if not rec_id:
-                        files[i]["status"] = "skipped"
-                        files[i]["error"] = "No recording"
-                        st.session_state.dl_completed += 1
+                        st.write(f"  {name} -- no recording, skipping")
+                        completed += 1
+                        skipped += 1
+                        results.append({"name": name, "status": "no recording"})
                         continue
 
                     url = boxcast.check_existing_download(session, rec_id)
                     if url:
-                        files[i]["status"] = "ready"
-                        ready.append((i, url))
+                        st.write(f"  {name} -- MP4 ready")
+                        ready.append((w, url))
                     else:
                         boxcast.trigger_export(session, rec_id)
-                        files[i]["status"] = "exporting"
-                        pending.append((i, rec_id))
+                        st.write(f"  {name} -- export triggered")
+                        pending.append((w, rec_id))
                 except Exception as e:
-                    files[i]["status"] = "failed"
-                    files[i]["error"] = str(e)
-                    st.session_state.dl_completed += 1
+                    st.write(f"  {name} -- FAILED: {e}")
+                    completed += 1
+                    failed += 1
+                    results.append({"name": name, "status": f"failed: {e}"})
 
-            # Download function
-            def do_download(idx, url):
-                f = files[idx]
-                filepath = Path(f["filepath"])
-                try:
-                    f["status"] = "downloading"
-                    resp = requests.get(url, stream=True)
-                    resp.raise_for_status()
-                    total_bytes = int(resp.headers.get("content-length", 0))
-                    downloaded = 0
-                    with open(filepath, "wb") as fh:
-                        for chunk in resp.iter_content(chunk_size=65536):
-                            if boxcast._shutdown.is_set():
-                                return
-                            fh.write(chunk)
-                            downloaded += len(chunk)
-                            if total_bytes:
-                                f["progress_pct"] = int(downloaded * 100 / total_bytes)
-                    f["status"] = "complete"
-                    f["progress_pct"] = 100
-                    f["size_mb"] = f"{filepath.stat().st_size / 1048576:.1f}"
-                except Exception as e:
-                    f["status"] = "failed"
-                    f["error"] = str(e)
-                st.session_state.dl_completed += 1
-                done = st.session_state.dl_completed
-                st.session_state.dl_overall_pct = int(done * 100 / total) if total else 0
-
-            # Phase 2+3: Download + Poll
-            st.session_state.dl_info = "Downloading..."
-            pool = ThreadPoolExecutor(max_workers=min(workers, len(ready) + len(pending) or 1))
-            futures = {}
-
-            for idx, url in ready:
-                futures[pool.submit(do_download, idx, url)] = idx
-
-            poll_start = time.time()
-            while pending and (time.time() - poll_start) < 1800:
-                if boxcast._shutdown.is_set():
-                    break
-                still_pending = []
-                for idx, rec_id in pending:
-                    try:
-                        auth.refresh_session(session)
-                        resp = boxcast.api_call("GET",
-                            f"{boxcast.API_BASE}/account/recordings/{rec_id}",
-                            session=session)
-                        data = resp.json()
-                        status = data.get("download_status", "")
-                        if status == "ready":
-                            url = data.get("download_url", "")
-                            if url:
-                                futures[pool.submit(do_download, idx, url)] = idx
-                        elif status == "failed":
-                            files[idx]["status"] = "failed"
-                            files[idx]["error"] = "Export failed"
-                            st.session_state.dl_completed += 1
-                        else:
-                            pct = 0
-                            if ":" in status:
-                                try: pct = int(status.split(":")[1])
-                                except: pass
-                            files[idx]["progress_pct"] = pct
-                            still_pending.append((idx, rec_id))
-                    except Exception as e:
-                        files[idx]["status"] = "failed"
-                        files[idx]["error"] = str(e)
-                        st.session_state.dl_completed += 1
-                pending = still_pending
-                done = st.session_state.dl_completed
-                st.session_state.dl_overall_pct = int(done * 100 / total) if total else 0
-                st.session_state.dl_info = (
-                    f"{len(pending)} exporting, "
-                    f"{st.session_state.dl_completed}/{total} done"
+                overall_bar.progress(
+                    min((i + 1) / total, 0.3),
+                    text=f"Phase 1: {i+1}/{total} checked"
                 )
+
+            phase1.update(label=f"Phase 1 complete: {len(ready)} ready, "
+                          f"{len(pending)} exporting, {skipped} skipped",
+                          state="complete")
+
+        # Phase 2+3: Download (parallel) + Poll pending
+        download_queue = list(ready)  # (work_item, url) tuples
+        dl_lock = threading.Lock()
+        dl_results = {}  # index -> {status, size_mb, error}
+
+        def do_download(w, url):
+            fp = w["filepath"]
+            name = w["name"]
+            try:
+                resp = requests.get(url, stream=True)
+                resp.raise_for_status()
+                with open(fp, "wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        fh.write(chunk)
+                size_mb = f"{fp.stat().st_size / 1048576:.1f}"
+                return {"name": name, "status": "downloaded", "size": size_mb}
+            except Exception as e:
+                return {"name": name, "status": f"failed: {e}", "size": ""}
+
+        with st.status(f"Phase 2: Downloading ({workers} parallel)...",
+                       expanded=True) as phase2:
+            pool = ThreadPoolExecutor(max_workers=workers)
+            active_futures = {}
+
+            # Submit ready downloads
+            for w, url in download_queue:
+                active_futures[pool.submit(do_download, w, url)] = w["name"]
+
+            # Poll pending exports
+            poll_start = time.time()
+            while pending or active_futures:
+                if time.time() - poll_start > 1800:
+                    st.write("Timeout waiting for exports.")
+                    break
+
+                # Check finished downloads
+                done_futs = [f for f in active_futures if f.done()]
+                for f in done_futs:
+                    r = f.result()
+                    completed += 1
+                    if "failed" in r["status"]:
+                        failed += 1
+                        st.write(f"  FAILED: {r['name']} -- {r['status']}")
+                    else:
+                        st.write(f"  Downloaded: {r['name']} ({r['size']} MB)")
+                    results.append(r)
+                    del active_futures[f]
+
+                overall_bar.progress(
+                    min(0.3 + (completed / total) * 0.7, 1.0),
+                    text=f"{completed}/{total} complete"
+                )
+
+                # Poll pending exports
                 if pending:
+                    still_pending = []
+                    for w, rec_id in pending:
+                        try:
+                            auth.refresh_session(session)
+                            resp = boxcast.api_call("GET",
+                                f"{boxcast.API_BASE}/account/recordings/{rec_id}",
+                                session=session)
+                            data = resp.json()
+                            status = data.get("download_status", "")
+                            if status == "ready":
+                                url = data.get("download_url", "")
+                                if url:
+                                    active_futures[pool.submit(do_download, w, url)] = w["name"]
+                                    st.write(f"  {w['name']} -- export ready, downloading")
+                            elif status == "failed":
+                                st.write(f"  {w['name']} -- export FAILED")
+                                completed += 1
+                                failed += 1
+                                results.append({"name": w["name"], "status": "export failed"})
+                            else:
+                                pct = ""
+                                if ":" in status:
+                                    try: pct = f" ({status.split(':')[1]}%)"
+                                    except: pass
+                                st.write(f"  {w['name']} -- {status}{pct}")
+                                still_pending.append((w, rec_id))
+                        except Exception as e:
+                            st.write(f"  {w['name']} -- poll error: {e}")
+                            still_pending.append((w, rec_id))
+                    pending = still_pending
+
+                if pending or active_futures:
                     time.sleep(5)
 
-            for fut in as_completed(futures):
-                pass
             pool.shutdown(wait=True)
 
-            done = st.session_state.dl_completed
-            st.session_state.dl_overall_pct = int(done * 100 / total) if total else 0
-            st.session_state.dl_info = "Download complete."
-            st.session_state.dl_running = False
-            st.session_state.dl_done = True
+            phase2.update(
+                label=f"Complete: {completed - skipped - failed} downloaded, "
+                      f"{skipped} skipped, {failed} failed",
+                state="complete"
+            )
 
-        except Exception as e:
-            st.session_state.dl_info = f"Error: {e}"
-            st.session_state.dl_running = False
-            st.session_state.dl_done = True
+        overall_bar.progress(1.0, text=f"Done: {completed}/{total}")
+        st.balloons() if failed == 0 else None
 
-    # Buttons
-    bcol1, bcol2 = st.columns([3, 1])
-    with bcol1:
-        dl_disabled = st.session_state.dl_running
-        if st.button(f"Download {sel_count} Broadcasts", type="primary",
-                     use_container_width=True, disabled=dl_disabled, key="dl_go"):
-            st.session_state.dl_running = True
-            st.session_state.dl_done = False
-            st.session_state.dl_completed = 0
-            st.session_state.dl_overall_pct = 0
-            boxcast._shutdown.clear()
-            output_dir = st.session_state.config.get("output_dir", "./downloads")
-            t = threading.Thread(target=_download_worker,
-                                 args=(selected, dl_speed, output_dir), daemon=True)
-            t.start()
-            st.rerun()
-    with bcol2:
-        if st.session_state.dl_running:
-            if st.button("Stop", key="dl_stop", type="secondary"):
-                boxcast._shutdown.set()
-                st.session_state.dl_running = False
-                st.session_state.dl_info = "Stopped."
-                st.rerun()
-
-    # Progress display
-    @st.fragment(run_every=2 if st.session_state.dl_running else None)
-    def dl_progress():
-        files = st.session_state.dl_files
-        if not files:
-            return
-
-        total = st.session_state.dl_total
-        completed = st.session_state.dl_completed
-
-        st.markdown(f"**{completed} of {total} complete**")
-        st.progress(st.session_state.dl_overall_pct / 100)
-
-        for f in files:
-            with st.container(border=True):
-                c1, c2 = st.columns([5, 1])
-                c1.markdown(f"**{f['filename']}**")
-                s = f["status"]
-                if s == "complete":
-                    c2.markdown(":green[Done]")
-                elif s == "downloading":
-                    c2.markdown(f":blue[{f['progress_pct']}%]")
-                elif s == "exporting":
-                    c2.markdown(f":orange[Export {f['progress_pct']}%]" if f['progress_pct'] else ":orange[Exporting]")
-                elif s == "failed":
-                    c2.markdown(":red[Failed]")
-                elif s == "skipped":
-                    c2.markdown(":gray[Skipped]")
-                else:
-                    c2.markdown(":gray[Queued]")
-
-                if s in ("downloading", "complete"):
-                    st.progress(f["progress_pct"] / 100)
-
-                parts = [f["venue"], f["duration"]]
-                if f["size_mb"]:
-                    parts.insert(0, f"{f['size_mb']} MB")
-                if f["error"]:
-                    parts.append(f":red[{f['error']}]")
-                st.caption(" -- ".join(parts))
-
-        if st.session_state.dl_info:
-            st.info(st.session_state.dl_info)
-
-    dl_progress()
+        # Summary
+        st.markdown(f"**Downloaded:** {completed - skipped - failed} | "
+                    f"**Skipped:** {skipped} | **Failed:** {failed}")
 
 
 # ----- VERIFY -----
