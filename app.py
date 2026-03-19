@@ -216,10 +216,23 @@ with col3:
     fetch_btn = st.button("Fetch Broadcasts", type="primary", use_container_width=True)
 
 if fetch_btn:
-    with st.spinner("Fetching broadcasts from BoxCast..."):
+    # Clear everything from previous fetch
+    st.session_state.broadcasts = []
+    st.session_state.fetched = False
+    st.session_state.dl_files = []
+    st.session_state.dl_done = False
+    st.session_state.dl_running = False
+    st.session_state.verify_results = []
+    st.session_state.verify_summary = {"ok": 0, "mismatch": 0, "corrupt": 0, "missing": 0}
+    st.session_state.del_results = []
+
+    start_str = date_to_str(fetch_start)
+    end_str = date_to_str(fetch_end)
+
+    with st.spinner(f"Fetching broadcasts from {start_str} to {end_str}..."):
         session = st.session_state.auth.session()
         config = st.session_state.config
-        raw = boxcast.fetch_broadcasts(session, date_to_str(fetch_start), date_to_str(fetch_end))
+        raw = boxcast.fetch_broadcasts(session, start_str, end_str)
         for bc in raw:
             bc["_venue"] = boxcast.detect_venue(bc, config)
             bc["_date"] = (bc.get("starts_at", "") or "")[:10]
@@ -230,17 +243,16 @@ if fetch_btn:
             bc["_channel"] = bc.get("channel_id", "")
         st.session_state.broadcasts = raw
         st.session_state.fetched = True
-        st.session_state.last_fetch_start = fetch_start
-        st.session_state.last_fetch_end = fetch_end
-        # Clear downstream state
-        st.session_state.dl_files = []
-        st.session_state.dl_done = False
-        st.session_state.verify_results = []
-        st.session_state.del_results = []
+        st.session_state.last_fetch_start = start_str
+        st.session_state.last_fetch_end = end_str
 
 if not st.session_state.fetched:
     st.info("Select a date range and click Fetch to begin.")
     st.stop()
+
+# Show what was fetched
+st.caption(f"Fetched: {st.session_state.last_fetch_start} to {st.session_state.last_fetch_end} "
+           f"-- {len(st.session_state.broadcasts)} broadcasts")
 
 
 # ===========================================================================
