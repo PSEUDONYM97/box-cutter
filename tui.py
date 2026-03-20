@@ -298,10 +298,12 @@ def first_run_setup(config):
         if default_venue:
             config["default_venue"] = default_venue.strip()
 
-    # Broadcast name in filename
+    # Broadcast title in filename
     console.print("\n[bold]Step 4: Filename Format[/bold]")
+    console.print('[dim]Example with title:    2020-03-15 Sunday Worship.mp4\n'
+                  'Example without title: 2020-03-15.mp4[/dim]\n')
     inc_name = questionary.confirm(
-        "Include broadcast name in filename? (e.g. 2020-03-15-Main Sunday Worship.mp4)",
+        "Include the broadcast title in filenames?",
         default=True,
     ).ask()
     config["include_broadcast_name"] = inc_name
