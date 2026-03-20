@@ -492,20 +492,18 @@ with action_tab_dl:
                     dl_progress[name]["status"] = f"failed"
                 return {"name": name, "status": f"failed: {e}", "size": ""}
 
-        with st.status(f"Phase 2: Downloading ({workers} parallel)...",
-                       expanded=True) as phase2:
-            pool = ThreadPoolExecutor(max_workers=workers)
-            active_futures = {}
+        st.markdown(f"**Downloading** ({workers} parallel)")
+        live_display = st.empty()
+        completed_display = st.empty()
 
-            for w, url in download_queue:
-                active_futures[pool.submit(do_download, w, url)] = w["name"]
+        pool = ThreadPoolExecutor(max_workers=workers)
+        active_futures = {}
 
-            # Live status display
-            live_display = st.empty()
-            completed_display = st.empty()
+        for w, url in download_queue:
+            active_futures[pool.submit(do_download, w, url)] = w["name"]
 
-            poll_start = time.time()
-            while pending or active_futures:
+        poll_start = time.time()
+        while pending or active_futures:
                 if time.time() - poll_start > 1800:
                     st.write("Timeout waiting for exports.")
                     break
@@ -607,14 +605,8 @@ with action_tab_dl:
                 if pending or active_futures:
                     time.sleep(2)
 
-            pool.shutdown(wait=True)
-            live_display.empty()
-
-            phase2.update(
-                label=f"Complete: {completed - skipped - failed} downloaded, "
-                      f"{skipped} skipped, {failed} failed",
-                state="complete"
-            )
+        pool.shutdown(wait=True)
+        live_display.empty()
 
         overall_bar.progress(1.0, text=f"Done: {completed}/{total}")
 
