@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
-BoxCast Archiver - Interactive TUI
-Guided menus wrapping the boxcast.py backend.
+Boxcaster - BoxCast Broadcast Archive Tool
+Interactive TUI wrapping the boxcast.py backend.
 Run: python tui.py
 """
+
+APP_NAME = "Boxcaster"
+APP_VERSION = "1.0.0"
 
 import sys
 
@@ -12,8 +15,8 @@ from rich.console import Console
 from rich.panel import Panel
 console = Console()
 console.print(Panel(
-    "[bold]BoxCast Archiver[/bold]\n"
-    "[dim]Download, verify, and manage BoxCast broadcasts[/dim]",
+    f"[bold]{APP_NAME}[/bold] [dim]v{APP_VERSION}[/dim]\n"
+    "[dim]BoxCast Broadcast Archive Tool[/dim]",
     border_style="red",
 ))
 console.print("[dim]Loading...[/dim]", end="\r")
@@ -39,6 +42,13 @@ import boxcast
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def venue_display(raw_venue, config):
+    """Map internal venue name (Main/NextGen) to configured display name."""
+    if raw_venue == "NextGen":
+        return config.get("venue_alt", "NextGen")
+    return config.get("venue_main", "Main")
+
 
 def format_duration(seconds):
     if not seconds:
@@ -100,37 +110,95 @@ def prompt_date_range():
     return str(start), str(end)
 
 
+def first_run_setup(config):
+    """Walk through first-time configuration. Returns updated config."""
+    console.print(f"\n[bold yellow]Welcome to {APP_NAME}![/bold yellow]")
+    console.print("[dim]Let's get you set up.\n[/dim]")
+
+    # API Key
+    console.print("[bold]Step 1: API Key[/bold]")
+    console.print("[dim]Your BoxCast API key has two parts separated by a colon (:)")
+    console.print("  Short part = Client ID  |  Long part = Client Secret[/dim]\n")
+
+    while True:
+        api_key = questionary.password("Paste your API key (CLIENT_ID:CLIENT_SECRET):").ask()
+        if api_key is None:
+            sys.exit(0)
+        if ":" in api_key:
+            break
+        console.print("[red]Must contain a colon (:) separating ID and SECRET.[/red]")
+
+    config["api_key"] = api_key
+
+    # Output directory
+    console.print("\n[bold]Step 2: Output Directory[/bold]")
+    console.print("[dim]Where should downloaded MP4 files be saved?[/dim]\n")
+    output = questionary.text("Output directory:", default="./downloads").ask()
+    if output:
+        config["output_dir"] = output.strip().strip('"').strip("'")
+
+    # Venue names
+    console.print("\n[bold]Step 3: Venue Names[/bold]")
+    console.print("[dim]Broadcasts are sorted into venues for file naming.")
+    console.print('  Default: "Main" and "NextGen"')
+    console.print("  Files get named like: 2020-03-15-Main BroadcastName.mp4[/dim]\n")
+
+    customize = questionary.confirm(
+        "Customize venue names?", default=False
+    ).ask()
+
+    if customize:
+        main_name = questionary.text(
+            "Primary venue name:", default=config.get("venue_main", "Main")
+        ).ask()
+        alt_name = questionary.text(
+            "Alternate venue name:", default=config.get("venue_alt", "NextGen")
+        ).ask()
+        if main_name:
+            config["venue_main"] = main_name.strip()
+        if alt_name:
+            config["venue_alt"] = alt_name.strip()
+
+    # Broadcast name in filename
+    console.print("\n[bold]Step 4: Filename Format[/bold]")
+    inc_name = questionary.confirm(
+        "Include broadcast name in filename? (e.g. 2020-03-15-Main Sunday Worship.mp4)",
+        default=True,
+    ).ask()
+    config["include_broadcast_name"] = inc_name
+
+    boxcast.save_config(config)
+    console.print("\n[green]Setup complete![/green]\n")
+    return config
+
+
 def ensure_connected():
-    """Load config and authenticate with visual feedback. Returns (auth, config)."""
+    """Load config, run setup if needed, authenticate. Returns (auth, config)."""
     from rich.status import Status
 
     config = boxcast.load_config()
     api_key = config.get("api_key", "")
 
+    # First run - no API key
     if not api_key:
-        console.print("\n[yellow]No API key found. Let's set one up.[/yellow]\n")
-        api_key = questionary.password("Paste your API key (CLIENT_ID:CLIENT_SECRET):").ask()
-        if not api_key or ":" not in api_key:
-            console.print("[red]Invalid key. Must contain a colon.[/red]")
-            sys.exit(1)
-        config["api_key"] = api_key
-        boxcast.save_config(config)
+        config = first_run_setup(config)
+        api_key = config.get("api_key", "")
 
-    with Status("[bold]Requesting auth token from BoxCast...", console=console) as status:
+    with Status(f"[bold]Connecting to BoxCast...", console=console) as status:
         try:
             auth = boxcast.BoxCastAuth.from_api_key(api_key)
-            status.update("[bold]Authenticating with BoxCast API...")
+            status.update("[bold]Authenticating...")
             auth.get_token()
             remaining = int(auth.token_expiry - time.time())
-            status.update("[bold]Verifying connection...")
-            time.sleep(0.3)  # brief pause so user sees the steps
+            status.update("[bold]Connected!")
+            time.sleep(0.3)
         except Exception as e:
             console.print(f"\n[red]Authentication failed: {e}[/red]")
-            console.print("[dim]Check your API key in Settings or re-run setup.[/dim]")
+            console.print("[dim]Run Settings to fix your API key.[/dim]")
             sys.exit(1)
 
-    console.print(f"[green]Connected to BoxCast API[/green] "
-                  f"[dim](token valid for {remaining // 60}m)[/dim]\n")
+    console.print(f"[green]Connected[/green] "
+                  f"[dim](token valid {remaining // 60}m)[/dim]\n")
     return auth, config
 
 
@@ -150,7 +218,8 @@ def fetch_and_display(auth, config):
 
     # Enrich
     for bc in broadcasts:
-        bc["_venue"] = boxcast.detect_venue(bc, config)
+        bc["_venue_raw"] = boxcast.detect_venue(bc, config)
+        bc["_venue"] = venue_display(bc["_venue_raw"], config)
         bc["_date"] = (bc.get("starts_at", "") or "")[:10]
         bc["_name"] = bc.get("name", bc["id"])
         dur = bc.get("recording_duration_seconds", 0) or 0
@@ -227,14 +296,13 @@ def select_broadcasts(broadcasts):
         return []
 
     # Quick selection
+    # Build venue filter options from what's actually in the data
+    venues = sorted(set(bc["_venue"] for bc in broadcasts))
+    venue_choices = ["All"] + [f"{v} only" for v in venues] + ["Pick individually"]
+
     choice = questionary.select(
         "Select broadcasts:",
-        choices=[
-            "All",
-            "Main only",
-            "NextGen only",
-            "Pick individually",
-        ]
+        choices=venue_choices,
     ).ask()
 
     if choice is None:
@@ -242,10 +310,6 @@ def select_broadcasts(broadcasts):
 
     if choice == "All":
         return broadcasts
-    elif choice == "Main only":
-        return [bc for bc in broadcasts if bc["_venue"] == "Main"]
-    elif choice == "NextGen only":
-        return [bc for bc in broadcasts if bc["_venue"] == "NextGen"]
     elif choice == "Pick individually":
         choices = [
             questionary.Choice(
@@ -257,6 +321,10 @@ def select_broadcasts(broadcasts):
         ]
         selected = questionary.checkbox("Select broadcasts:", choices=choices).ask()
         return selected if selected else []
+    else:
+        # Venue filter - strip " only" suffix
+        venue_name = choice.replace(" only", "")
+        return [bc for bc in broadcasts if bc["_venue"] == venue_name]
 
 
 # ---------------------------------------------------------------------------
@@ -668,18 +736,28 @@ def action_delete(selected, auth, config):
 def settings_menu(config):
     """Edit configuration."""
     while True:
-        console.print("\n[bold]Settings[/bold]\n")
-        console.print(f"  API Key:     {config.get('api_key', '')[:8]}...")
-        console.print(f"  Output Dir:  {config.get('output_dir', './downloads')}")
-        console.print(f"  NextGen IDs: {config.get('nextgen_channels', [])}")
-        console.print(f"  Name in file: {config.get('include_broadcast_name', True)}")
-        console.print()
+        console.clear()
+        console.print("[bold]Settings[/bold]\n")
+
+        table = Table(box=box.SIMPLE, show_header=False, expand=True)
+        table.add_column("Setting", width=20)
+        table.add_column("Value")
+        table.add_row("API Key", f"{config.get('api_key', '')[:8]}...")
+        table.add_row("Output Dir", config.get("output_dir", "./downloads"))
+        table.add_row("Primary Venue", config.get("venue_main", "Main"))
+        table.add_row("Alternate Venue", config.get("venue_alt", "NextGen"))
+        table.add_row("NextGen Channels", ", ".join(config.get("nextgen_channels", [])) or "[dim]none[/dim]")
+        table.add_row("NextGen Patterns", ", ".join(config.get("nextgen_patterns", [])))
+        table.add_row("Name in Filename", str(config.get("include_broadcast_name", True)))
+        console.print(table)
 
         choice = questionary.select(
             "Edit:",
             choices=[
                 "Output directory",
+                "Venue names",
                 "NextGen channel IDs",
+                "NextGen name patterns",
                 "Include broadcast name in filename",
                 "Re-enter API key",
                 "Back to main menu",
@@ -695,35 +773,70 @@ def settings_menu(config):
             if val:
                 config["output_dir"] = val.strip().strip('"').strip("'")
                 boxcast.save_config(config)
-                console.print(f"[green]Saved: {val}[/green]")
 
-        elif "NextGen" in choice:
+        elif "Venue names" in choice:
+            main = questionary.text("Primary venue name:",
+                                     default=config.get("venue_main", "Main")).ask()
+            alt = questionary.text("Alternate venue name:",
+                                    default=config.get("venue_alt", "NextGen")).ask()
+            if main:
+                config["venue_main"] = main.strip()
+            if alt:
+                config["venue_alt"] = alt.strip()
+            boxcast.save_config(config)
+
+        elif "channel IDs" in choice:
             current = ", ".join(config.get("nextgen_channels", []))
             val = questionary.text("NextGen channel IDs (comma-separated):",
                                    default=current).ask()
             if val is not None:
                 config["nextgen_channels"] = [c.strip() for c in val.split(",") if c.strip()]
                 boxcast.save_config(config)
-                console.print(f"[green]Saved: {config['nextgen_channels']}[/green]")
+
+        elif "name patterns" in choice:
+            current = ", ".join(config.get("nextgen_patterns", ["nextgen", "next gen", "next-gen"]))
+            val = questionary.text("NextGen name patterns (comma-separated):",
+                                   default=current).ask()
+            if val is not None:
+                config["nextgen_patterns"] = [p.strip() for p in val.split(",") if p.strip()]
+                boxcast.save_config(config)
 
         elif "broadcast name" in choice:
             val = questionary.confirm("Include broadcast name in filename?",
                                       default=config.get("include_broadcast_name", True)).ask()
             config["include_broadcast_name"] = val
             boxcast.save_config(config)
-            console.print(f"[green]Saved: {val}[/green]")
 
         elif "API key" in choice:
             val = questionary.password("New API key (CLIENT_ID:SECRET):").ask()
             if val and ":" in val:
                 config["api_key"] = val
                 boxcast.save_config(config)
-                console.print("[green]Saved.[/green]")
 
 
 # ---------------------------------------------------------------------------
 # Main menu loop
 # ---------------------------------------------------------------------------
+
+def draw_header(config, broadcasts, selected):
+    """Draw the persistent header showing current state."""
+    console.clear()
+    console.print(Panel(
+        f"[bold]{APP_NAME}[/bold] [dim]v{APP_VERSION}[/dim]",
+        border_style="red",
+    ))
+
+    # Status line
+    parts = [f"[green]Connected[/green]"]
+    out_dir = config.get("output_dir", "./downloads")
+    parts.append(f"[dim]Output: {out_dir}[/dim]")
+    if broadcasts:
+        parts.append(f"[cyan]{len(broadcasts)} broadcasts loaded[/cyan]")
+    if selected:
+        parts.append(f"[bold]{len(selected)} selected[/bold]")
+    console.print("  ".join(parts))
+    console.print()
+
 
 def main():
     auth, config = ensure_connected()
@@ -731,7 +844,8 @@ def main():
     selected = []
 
     while True:
-        # Main menu
+        draw_header(config, broadcasts, selected)
+
         has_list = len(broadcasts) > 0
         has_selection = len(selected) > 0
 
