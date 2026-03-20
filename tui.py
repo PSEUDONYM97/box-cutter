@@ -127,7 +127,8 @@ WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 
 def get_output_dir(config):
     """Get output directory from config, stripping quotes."""
-    return get_output_dir(config)
+    raw = config.get("output_dir", "./downloads")
+    return Path(raw.strip().strip('"').strip("'"))
 
 
 def venue_display(raw_venue, config):
