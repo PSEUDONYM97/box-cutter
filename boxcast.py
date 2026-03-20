@@ -404,29 +404,46 @@ def sanitize_name(name):
     return re.sub(r'\s+', ' ', cleaned).strip()
 
 
-def make_filename(broadcast, venue, config):
+def make_filename(broadcast, venue, config, prefix="", suffix=""):
     starts_at = broadcast.get("starts_at", "")
     date_str = starts_at[:10] if starts_at else "unknown-date"
 
-    # To disable broadcast name in filenames, set
-    # "include_broadcast_name": false in boxcast_config.json
+    parts = []
+    if prefix:
+        parts.append(prefix)
+    parts.append(date_str)
+
     if config.get("include_broadcast_name", True):
         name = sanitize_name(broadcast.get("name", ""))
-        return f"{date_str}-{venue} {name}.mp4"
+        if name:
+            parts.append(name)
 
-    return f"{date_str}-{venue}.mp4"
+    if suffix:
+        parts.append(suffix)
+
+    return " ".join(parts) + ".mp4"
 
 
-def resolve_filepath(output_dir, broadcast, venue, taken_paths, config):
-    """Get a unique filepath, appending -2, -3 etc. on collision."""
-    base = make_filename(broadcast, venue, config)
+def resolve_filepath(output_dir, broadcast, venue, taken_paths, config,
+                     prefix="", suffix=""):
+    """Get a unique filepath. Uses venue subfolders if venues are configured."""
+    base = make_filename(broadcast, venue, config, prefix=prefix, suffix=suffix)
     stem = base.rsplit(".", 1)[0]
-    filepath = output_dir / base
+
+    # Use venue subfolder if venues are configured
+    has_venues = bool(config.get("venues"))
+    if has_venues:
+        target_dir = output_dir / venue
+        target_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        target_dir = output_dir
+
+    filepath = target_dir / base
 
     counter = 1
     while str(filepath) in taken_paths or filepath.exists():
         counter += 1
-        filepath = output_dir / f"{stem}-{counter}.mp4"
+        filepath = target_dir / f"{stem}-{counter}.mp4"
 
     taken_paths.add(str(filepath))
     return filepath
@@ -955,21 +972,28 @@ def mp4_is_valid(filepath):
 
 
 def find_existing_file(output_dir, broadcast, venue, config):
-    """Find the file on disk for a broadcast, checking base name and -N variants."""
+    """Find the file on disk for a broadcast, checking subfolders and -N variants."""
     base = make_filename(broadcast, venue, config)
     stem = base.rsplit(".", 1)[0]
-    filepath = output_dir / base
 
-    if filepath.exists():
-        return filepath
+    # Check both flat and venue subfolder locations
+    search_dirs = [output_dir]
+    venue_dir = output_dir / venue
+    if venue_dir.exists():
+        search_dirs.append(venue_dir)
 
-    # Check collision variants: -2, -3, etc.
-    counter = 2
-    while counter <= 20:
-        candidate = output_dir / f"{stem}-{counter}.mp4"
-        if candidate.exists():
-            return candidate
-        counter += 1
+    for search_dir in search_dirs:
+        filepath = search_dir / base
+        if filepath.exists():
+            return filepath
+
+        # Check collision variants: -2, -3, etc.
+        counter = 2
+        while counter <= 20:
+            candidate = search_dir / f"{stem}-{counter}.mp4"
+            if candidate.exists():
+                return candidate
+            counter += 1
 
     return None
 

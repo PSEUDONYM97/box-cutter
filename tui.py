@@ -560,6 +560,17 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
     """Download selected broadcasts as MP4 with dynamic speed control."""
     output_dir = config.get("output_dir", "./downloads").strip().strip('"').strip("'")
 
+    # Optional prefix/suffix for this download batch
+    dl_prefix = ""
+    dl_suffix = ""
+    if not skip_prompts:
+        customize_name = questionary.confirm(
+            "Add a prefix or suffix to filenames for this batch?", default=False
+        ).ask()
+        if customize_name:
+            dl_prefix = (questionary.text("Prefix (blank to skip):").ask() or "").strip()
+            dl_suffix = (questionary.text("Suffix (blank to skip):").ask() or "").strip()
+
     # Start at remembered speed (or medium), adjustable during download
     if speed_override:
         initial_workers = boxcast.SPEED_PROFILES.get(speed_override, 5)
@@ -572,14 +583,17 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
 
     total = len(selected)
 
-    # Concurrency semaphore - controls how many downloads run simultaneously
-    # Main thread adjusts this via acquire/release based on key input
+    # Concurrency semaphore
     concurrency = threading.Semaphore(initial_workers)
-    current_workers = [initial_workers]  # mutable for closure access
+    current_workers = [initial_workers]
     speed_label = {1: "1", 2: "low(2)", 3: "3", 4: "4", 5: "med(5)",
                    6: "6", 7: "7", 8: "8", 9: "9", 10: "max(10)"}
 
     console.print(f"\n[bold]Downloading {total} broadcasts to {output_path.resolve()}[/bold]")
+    if dl_prefix or dl_suffix:
+        console.print(f"[dim]Filename: {dl_prefix + ' ' if dl_prefix else ''}"
+                      f"yyyy-mm-dd BroadcastName"
+                      f"{' ' + dl_suffix if dl_suffix else ''}.mp4[/dim]")
     console.print(f"[dim]Speed: {current_workers[0]} parallel | "
                   f"Press + to speed up, - to slow down | Ctrl+C to stop[/dim]\n")
 
@@ -588,7 +602,8 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
     work = []
     for bc in selected:
         venue = bc["_venue"]
-        filepath = boxcast.resolve_filepath(output_path, bc, venue, taken, config)
+        filepath = boxcast.resolve_filepath(output_path, bc, venue, taken, config,
+                                              prefix=dl_prefix, suffix=dl_suffix)
         work.append({"bc": bc, "venue": venue, "filepath": filepath,
                      "name": bc["_name"]})
 
