@@ -1,5 +1,10 @@
 {
   "api_key": "YOUR_CLIENT_ID:YOUR_CLIENT_SECRET",
-  "nextgen_channels": [],
-  "nextgen_patterns": ["nextgen", "next gen", "next-gen"]
+  "output_dir": "./downloads",
+  "venues": [
+    {"name": "NextGen", "patterns": ["nextgen", "next gen", "next-gen"]}
+  ],
+  "default_venue": "Main",
+  "include_broadcast_name": true,
+  "last_speed": "medium"
 }
