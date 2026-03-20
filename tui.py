@@ -389,12 +389,6 @@ def fetch_and_display(auth, config):
         console.print(f"[yellow]Non-Sundays: {non_sun} (may include special events)[/yellow]")
     console.print(f"[dim]Date range: {broadcasts[0]['_date']} to {broadcasts[-1]['_date']}[/dim]\n")
 
-    # Ask whether to browse or skip to selection
-    browse = questionary.confirm("Browse the full list?", default=False).ask()
-
-    if not browse:
-        return broadcasts
-
     # Paginated display
     page_size = 25
     total_pages = (len(broadcasts) + page_size - 1) // page_size
