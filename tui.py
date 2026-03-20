@@ -357,6 +357,7 @@ def fetch_and_display(auth, config):
     end_iso = f"{end}T23:59:59Z"
     import json as _json
 
+    fetch_start_time = time.time()
     with Status(f"[bold]Fetching broadcasts...", console=console) as status:
         while True:
             resp = boxcast.api_call("GET", f"{boxcast.API_BASE}/account/broadcasts",
@@ -370,7 +371,22 @@ def fetch_and_display(auth, config):
             if not batch:
                 break
             broadcasts.extend(batch)
-            status.update(f"[bold]Fetching broadcasts... {len(broadcasts)} found so far")
+            elapsed = int(time.time() - fetch_start_time)
+
+            # Show total if pagination header tells us
+            total_hint = ""
+            pag_peek = resp.headers.get("X-Pagination")
+            if pag_peek:
+                try:
+                    total_count = _json.loads(pag_peek).get("total")
+                    if total_count:
+                        total_hint = f" of ~{total_count}"
+                except:
+                    pass
+
+            status.update(f"[bold]Fetching broadcasts... "
+                          f"{len(broadcasts)}{total_hint} "
+                          f"({elapsed}s)")
 
             pag_header = resp.headers.get("X-Pagination")
             if pag_header:
