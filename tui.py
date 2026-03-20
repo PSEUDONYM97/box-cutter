@@ -780,8 +780,25 @@ def action_verify(selected, auth, config):
                                 skip_prompts=True, speed_override="medium")
 
 
+def is_special_event(bc):
+    """Check if a broadcast looks like a special event (funeral, CR, etc.)."""
+    name = bc.get("_name", "").lower()
+    day = bc.get("_day", "Sun")
+    keywords = ["funeral", "memorial", "celebration of life", "homegoing",
+                "testimony", "testimonies", "celebrate recovery", "cr "]
+
+    for kw in keywords:
+        if kw in name:
+            return True, f"name contains '{kw}'"
+
+    if day != "Sun":
+        return True, f"non-Sunday ({day})"
+
+    return False, ""
+
+
 def action_delete(selected, auth, config):
-    """Delete selected broadcasts from BoxCast."""
+    """Delete selected broadcasts with smart protection for special events."""
     console.print()
     console.print(Panel(
         "[bold red]DANGER ZONE[/bold red]\n\n"
@@ -790,13 +807,85 @@ def action_delete(selected, auth, config):
         border_style="red",
     ))
 
-    console.print(f"\n[bold]{len(selected)} broadcasts will be deleted:[/bold]\n")
+    # Split into safe-to-delete and flagged-for-review
+    safe = []
+    flagged = []
     for bc in selected:
-        console.print(f"  {bc['_date']}  {bc['_venue']:8s}  {bc['_name']}")
+        is_special, reason = is_special_event(bc)
+        if is_special:
+            bc["_flag_reason"] = reason
+            flagged.append(bc)
+        else:
+            safe.append(bc)
 
+    # Show safe-to-delete
+    if safe:
+        console.print(f"\n[bold green]Safe to delete ({len(safe)}):[/bold green]")
+        for bc in safe[:10]:
+            console.print(f"  {bc['_date']} {bc.get('_day',''):3s}  {bc['_venue']:8s}  {bc['_name']}")
+        if len(safe) > 10:
+            console.print(f"  [dim]... and {len(safe) - 10} more[/dim]")
+
+    # Show flagged items
+    if flagged:
+        console.print(f"\n[bold yellow]Review before deleting ({len(flagged)}):[/bold yellow]")
+        console.print("[dim]These look like special events (non-Sunday or keyword match)[/dim]\n")
+        for bc in flagged:
+            console.print(f"  [yellow]{bc['_date']} {bc.get('_day',''):3s}[/yellow]  "
+                          f"{bc['_venue']:8s}  {bc['_name']}  "
+                          f"[dim]({bc['_flag_reason']})[/dim]")
+
+    # Let user choose what to delete
     console.print()
+    if flagged and safe:
+        del_choice = questionary.select(
+            "What would you like to delete?",
+            choices=[
+                f"Safe items only ({len(safe)}) -- skip flagged special events",
+                f"Everything ({len(selected)}) -- including flagged items",
+                "Pick individually",
+                "Cancel",
+            ]
+        ).ask()
+    elif flagged:
+        del_choice = questionary.select(
+            "All selected broadcasts are flagged as possible special events.",
+            choices=[
+                f"Delete all ({len(flagged)}) -- I've reviewed them",
+                "Pick individually",
+                "Cancel",
+            ]
+        ).ask()
+    else:
+        del_choice = f"Everything ({len(selected)})"
+
+    if del_choice is None or del_choice == "Cancel":
+        console.print("[dim]Cancelled.[/dim]")
+        return
+
+    if "Safe items only" in del_choice:
+        to_delete = safe
+    elif "Everything" in del_choice or "Delete all" in del_choice:
+        to_delete = selected
+    elif "Pick individually" in del_choice:
+        choices = []
+        for bc in selected:
+            is_special, reason = is_special_event(bc)
+            label = f"{bc['_date']} {bc.get('_day',''):3s}  {bc['_venue']:8s}  {bc['_name']}"
+            if is_special:
+                label += f"  [!!{reason}]"
+            choices.append(questionary.Choice(label, value=bc, checked=not is_special))
+        to_delete = questionary.checkbox("Select broadcasts to delete:", choices=choices).ask()
+        if not to_delete:
+            console.print("[dim]Cancelled.[/dim]")
+            return
+    else:
+        return
+
+    # Final confirmation
+    console.print(f"\n[bold red]{len(to_delete)} broadcasts will be permanently deleted.[/bold red]")
     confirm = questionary.text(
-        f"Type DELETE to permanently remove {len(selected)} broadcasts:"
+        f"Type DELETE to confirm:"
     ).ask()
 
     if confirm != "DELETE":
@@ -810,20 +899,21 @@ def action_delete(selected, auth, config):
     with Progress(SpinnerColumn(), TextColumn("{task.description}"),
                   BarColumn(), TextColumn("{task.completed}/{task.total}"),
                   console=console) as progress:
-        task = progress.add_task("Deleting", total=len(selected))
+        task = progress.add_task("Deleting", total=len(to_delete))
 
-        for bc in selected:
+        for bc in to_delete:
             try:
                 auth.refresh_session(session)
                 boxcast.delete_broadcast(session, bc["id"])
-                progress.console.print(f"  [green]Deleted[/green] {bc['_name']}")
                 deleted += 1
             except Exception as e:
-                progress.console.print(f"  [red]Failed[/red] {bc['_name']}: {e}")
                 failed += 1
             progress.advance(task)
 
-    console.print(f"\n[green]Deleted: {deleted}[/green] | [red]Failed: {failed}[/red]\n")
+    console.print(f"\n[green]Deleted: {deleted}[/green] | [red]Failed: {failed}[/red]")
+    if flagged and "Safe items only" in (del_choice or ""):
+        console.print(f"[yellow]Preserved: {len(flagged)} flagged special events[/yellow]")
+    console.print()
 
 
 # ---------------------------------------------------------------------------
@@ -841,20 +931,28 @@ def settings_menu(config):
         table.add_column("Value")
         table.add_row("API Key", f"{config.get('api_key', '')[:8]}...")
         table.add_row("Output Dir", config.get("output_dir", "./downloads"))
-        table.add_row("Primary Venue", config.get("venue_main", "Main"))
-        table.add_row("Alternate Venue", config.get("venue_alt", "NextGen"))
-        table.add_row("NextGen Channels", ", ".join(config.get("nextgen_channels", [])) or "[dim]none[/dim]")
-        table.add_row("NextGen Patterns", ", ".join(config.get("nextgen_patterns", [])))
+        table.add_row("Default Venue", config.get("default_venue", config.get("venue_main", "Main")))
         table.add_row("Name in Filename", str(config.get("include_broadcast_name", True)))
+
+        # Show venues
+        venues = config.get("venues", [])
+        if venues:
+            for v in venues:
+                pats = ", ".join(v.get("patterns", []))
+                table.add_row(f"  Venue: {v['name']}", f"patterns: {pats}" if pats else "[dim]no patterns[/dim]")
+        else:
+            # Legacy format display
+            ng_pats = ", ".join(config.get("nextgen_patterns", []))
+            alt_name = config.get("venue_alt", "NextGen")
+            table.add_row(f"  Venue: {alt_name}", f"patterns: {ng_pats}")
+
         console.print(table)
 
         choice = questionary.select(
             "Edit:",
             choices=[
                 "Output directory",
-                "Venue names",
-                "NextGen channel IDs",
-                "NextGen name patterns",
+                "Manage venues",
                 "Include broadcast name in filename",
                 "Re-enter API key",
                 "Back to main menu",
@@ -871,32 +969,8 @@ def settings_menu(config):
                 config["output_dir"] = val.strip().strip('"').strip("'")
                 boxcast.save_config(config)
 
-        elif "Venue names" in choice:
-            main = questionary.text("Primary venue name:",
-                                     default=config.get("venue_main", "Main")).ask()
-            alt = questionary.text("Alternate venue name:",
-                                    default=config.get("venue_alt", "NextGen")).ask()
-            if main:
-                config["venue_main"] = main.strip()
-            if alt:
-                config["venue_alt"] = alt.strip()
-            boxcast.save_config(config)
-
-        elif "channel IDs" in choice:
-            current = ", ".join(config.get("nextgen_channels", []))
-            val = questionary.text("NextGen channel IDs (comma-separated):",
-                                   default=current).ask()
-            if val is not None:
-                config["nextgen_channels"] = [c.strip() for c in val.split(",") if c.strip()]
-                boxcast.save_config(config)
-
-        elif "name patterns" in choice:
-            current = ", ".join(config.get("nextgen_patterns", ["nextgen", "next gen", "next-gen"]))
-            val = questionary.text("NextGen name patterns (comma-separated):",
-                                   default=current).ask()
-            if val is not None:
-                config["nextgen_patterns"] = [p.strip() for p in val.split(",") if p.strip()]
-                boxcast.save_config(config)
+        elif "venues" in choice:
+            _edit_venues(config)
 
         elif "broadcast name" in choice:
             val = questionary.confirm("Include broadcast name in filename?",
@@ -909,6 +983,81 @@ def settings_menu(config):
             if val and ":" in val:
                 config["api_key"] = val
                 boxcast.save_config(config)
+
+
+def _edit_venues(config):
+    """Manage venue definitions."""
+    # Migrate legacy format to new format if needed
+    venues = config.get("venues")
+    if not venues:
+        alt_name = config.get("venue_alt", "NextGen")
+        alt_pats = config.get("nextgen_patterns", ["nextgen", "next gen", "next-gen"])
+        venues = [{"name": alt_name, "patterns": alt_pats}]
+
+    default_venue = config.get("default_venue", config.get("venue_main", "Main"))
+
+    while True:
+        console.clear()
+        console.print("[bold]Venue Configuration[/bold]\n")
+        console.print(f"Default venue (unmatched broadcasts): [bold]{default_venue}[/bold]\n")
+
+        for i, v in enumerate(venues, 1):
+            pats = ", ".join(v.get("patterns", []))
+            console.print(f"  {i}. [bold]{v['name']}[/bold]  patterns: {pats or '[dim]none[/dim]'}")
+
+        console.print()
+        action = questionary.select(
+            "Action:",
+            choices=[
+                "Change default venue name",
+                "Add venue",
+                "Edit venue",
+                "Remove venue",
+                "Done",
+            ]
+        ).ask()
+
+        if action is None or action == "Done":
+            config["venues"] = venues
+            config["default_venue"] = default_venue
+            boxcast.save_config(config)
+            return
+
+        if "default" in action:
+            val = questionary.text("Default venue name:", default=default_venue).ask()
+            if val:
+                default_venue = val.strip()
+
+        elif "Add" in action:
+            name = questionary.text("New venue name:").ask()
+            if name:
+                pats = questionary.text("Name patterns (comma-separated):").ask()
+                patterns = [p.strip() for p in (pats or "").split(",") if p.strip()]
+                venues.append({"name": name.strip(), "patterns": patterns})
+
+        elif "Edit" in action:
+            if not venues:
+                continue
+            edit_choices = [f"{v['name']} ({', '.join(v.get('patterns',[]))})" for v in venues]
+            pick = questionary.select("Edit which venue?", choices=edit_choices).ask()
+            if pick:
+                idx = edit_choices.index(pick)
+                v = venues[idx]
+                new_name = questionary.text("Venue name:", default=v["name"]).ask()
+                new_pats = questionary.text("Patterns (comma-separated):",
+                    default=", ".join(v.get("patterns", []))).ask()
+                if new_name:
+                    v["name"] = new_name.strip()
+                if new_pats is not None:
+                    v["patterns"] = [p.strip() for p in new_pats.split(",") if p.strip()]
+
+        elif "Remove" in action:
+            if not venues:
+                continue
+            rm_choices = [f"{v['name']}" for v in venues]
+            pick = questionary.select("Remove which venue?", choices=rm_choices).ask()
+            if pick:
+                venues = [v for v in venues if v["name"] != pick]
 
 
 # ---------------------------------------------------------------------------

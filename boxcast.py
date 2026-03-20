@@ -117,8 +117,16 @@ def log(msg):
 # ---------------------------------------------------------------------------
 
 DEFAULT_CONFIG = {
+    # Legacy fields (still supported for backwards compat)
     "nextgen_channels": [],
     "nextgen_patterns": ["nextgen", "next gen", "next-gen"],
+    # Generic venue system: list of {name, patterns}
+    # First match wins. Unmatched = default_venue.
+    # "venues": [
+    #     {"name": "NextGen", "patterns": ["nextgen", "next gen", "next-gen"]},
+    #     {"name": "Fellowship Hall", "patterns": ["fellowship"]},
+    # ],
+    # "default_venue": "Main",
 }
 
 
@@ -225,18 +233,29 @@ def api_call(method, url, session=None, retries=MAX_RETRIES, **kwargs):
 # ---------------------------------------------------------------------------
 
 def detect_venue(broadcast, config):
-    """Classify broadcast as NextGen or Main based on channel ID or name."""
-    channel_id = broadcast.get("channel_id", "")
+    """Classify broadcast into a venue based on name patterns.
+    Supports both the new generic venues list and legacy nextgen_* fields."""
     name = broadcast.get("name", "").lower()
 
+    # New generic venue system
+    venues = config.get("venues")
+    if venues:
+        for venue in venues:
+            for pattern in venue.get("patterns", []):
+                if pattern.lower() in name:
+                    return venue["name"]
+        return config.get("default_venue", "Main")
+
+    # Legacy format: nextgen_channels + nextgen_patterns
+    channel_id = broadcast.get("channel_id", "")
     if channel_id in config.get("nextgen_channels", []):
-        return "NextGen"
+        return config.get("venue_alt", "NextGen")
 
     for pattern in config.get("nextgen_patterns", []):
         if pattern.lower() in name:
-            return "NextGen"
+            return config.get("venue_alt", "NextGen")
 
-    return "Main"
+    return config.get("venue_main", "Main")
 
 
 # ---------------------------------------------------------------------------
