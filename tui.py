@@ -218,27 +218,46 @@ def first_run_setup(config):
     if output:
         config["output_dir"] = output.strip().strip('"').strip("'")
 
-    # Venue names
-    console.print("\n[bold]Step 3: Venue Names[/bold]")
-    console.print('[dim]Broadcasts are sorted into venues for file naming.\n'
-                  '  Default: "Main" and "NextGen"\n'
-                  '  Files get named like: 2020-03-15-Main BroadcastName.mp4[/dim]\n')
+    # Venues
+    console.print("\n[bold]Step 3: Venues[/bold]")
+    console.print('[dim]Venue names appear in your downloaded filenames.\n'
+                  'You can always change this later in Settings.[/dim]\n')
 
-    customize = questionary.confirm(
-        "Customize venue names?", default=False
+    multiple = questionary.confirm(
+        "Do you have more than one filming location?", default=False
     ).ask()
 
-    if customize:
-        main_name = questionary.text(
-            "Primary venue name:", default=config.get("venue_main", "Main")
+    if multiple:
+        console.print("\n[dim]We'll use keywords in broadcast names to sort them.[/dim]\n")
+
+        default_venue = questionary.text(
+            "What's your main/primary location called?",
+            default="Main",
         ).ask()
-        alt_name = questionary.text(
-            "Alternate venue name:", default=config.get("venue_alt", "NextGen")
+        if default_venue:
+            config["default_venue"] = default_venue.strip()
+
+        venues = []
+        console.print("\n[dim]Now add your other locations. Leave name blank when done.[/dim]\n")
+        while True:
+            name = questionary.text("Additional location name (blank to finish):").ask()
+            if not name or not name.strip():
+                break
+            patterns = questionary.text(
+                f"Keywords that appear in broadcast names for '{name.strip()}' (comma-separated):"
+            ).ask()
+            pats = [p.strip() for p in (patterns or "").split(",") if p.strip()]
+            venues.append({"name": name.strip(), "patterns": pats})
+            console.print(f"[green]Added: {name.strip()}[/green]")
+        if venues:
+            config["venues"] = venues
+    else:
+        default_venue = questionary.text(
+            "What should your location be called in filenames?",
+            default="Main",
         ).ask()
-        if main_name:
-            config["venue_main"] = main_name.strip()
-        if alt_name:
-            config["venue_alt"] = alt_name.strip()
+        if default_venue:
+            config["default_venue"] = default_venue.strip()
 
     # Broadcast name in filename
     console.print("\n[bold]Step 4: Filename Format[/bold]")
