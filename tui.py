@@ -592,6 +592,9 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
         refresh_per_second=4,
     ) as progress:
 
+        # Column header
+        console.print(f"[dim]{'Broadcast':<50s} {'Progress':^30s} {'Size':>12s} {'Speed':>10s} {'ETA':>8s}[/dim]")
+
         # Phase 1 task
         phase1_task = progress.add_task(
             "[bold white]Phase 1: Triggering exports", total=total)
