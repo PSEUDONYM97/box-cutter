@@ -302,6 +302,64 @@ def fetch_and_display(auth, config):
     return broadcasts
 
 
+def view_broadcasts_paged(broadcasts):
+    """Paginated read-only view of broadcasts."""
+    page_size = 20
+    total_pages = max(1, (len(broadcasts) + page_size - 1) // page_size)
+    page = 0
+
+    while True:
+        console.clear()
+        start_idx = page * page_size
+        end_idx = min(start_idx + page_size, len(broadcasts))
+
+        table = Table(box=box.SIMPLE, show_lines=False,
+                      title=f"Selected Broadcasts - Page {page + 1}/{total_pages}")
+        table.add_column("#", style="dim", width=4)
+        table.add_column("Date", width=12)
+        table.add_column("Day", width=5)
+        table.add_column("Name", min_width=30)
+        table.add_column("Venue", width=10)
+        table.add_column("Duration", width=8, justify="right")
+
+        for i, bc in enumerate(broadcasts[start_idx:end_idx], start_idx + 1):
+            venue_style = "cyan" if bc.get("_venue_raw") == "NextGen" else ""
+            day_style = "dim" if bc.get("_day") == "Sun" else "yellow bold"
+            table.add_row(
+                str(i), bc["_date"],
+                Text(bc.get("_day", "?"), style=day_style),
+                bc["_name"],
+                Text(bc["_venue"], style=venue_style),
+                bc.get("_duration", ""),
+            )
+
+        console.print(table)
+        console.print(f"\n[dim]{len(broadcasts)} broadcasts total[/dim]")
+
+        if total_pages <= 1:
+            questionary.press_any_key_to_continue("Press any key to continue...").ask()
+            return
+
+        nav_choices = []
+        if page < total_pages - 1:
+            nav_choices.append("Next page")
+        if page > 0:
+            nav_choices.append("Previous page")
+        nav_choices.append("Done")
+
+        nav = questionary.select(
+            f"Showing {start_idx + 1}-{end_idx} of {len(broadcasts)}",
+            choices=nav_choices,
+        ).ask()
+
+        if nav is None or nav == "Done":
+            return
+        elif nav == "Next page":
+            page += 1
+        elif nav == "Previous page":
+            page -= 1
+
+
 def select_broadcasts(broadcasts):
     """Let user filter and select broadcasts. Returns selected list."""
     if not broadcasts:
@@ -343,6 +401,8 @@ def select_broadcasts(broadcasts):
     elif "Non-Sundays only" in choice:
         return non_sunday
     elif choice == "Pick individually":
+        # Get terminal height for scrollable checkbox
+        term_height = console.size.height - 5  # leave room for prompt
         choices = [
             questionary.Choice(
                 f"{bc['_date']} {bc['_day']}  {bc['_venue']:8s}  {bc['_name']}",
@@ -351,7 +411,12 @@ def select_broadcasts(broadcasts):
             )
             for bc in broadcasts
         ]
-        selected = questionary.checkbox("Select broadcasts:", choices=choices).ask()
+        console.print("[dim]Use arrow keys to scroll, Space to toggle, Enter to confirm[/dim]\n")
+        selected = questionary.checkbox(
+            "Select broadcasts (scroll with arrows):",
+            choices=choices,
+            instruction=" ",
+        ).ask()
         return selected if selected else []
     else:
         # Venue filter - extract venue name before " only"
@@ -850,7 +915,7 @@ def settings_menu(config):
 # Main menu loop
 # ---------------------------------------------------------------------------
 
-def draw_header(config, broadcasts, selected):
+def draw_header(config, broadcasts, selected, show_selected_list=False):
     """Draw the persistent header showing current state."""
     console.clear()
     console.print(Panel(
@@ -863,10 +928,37 @@ def draw_header(config, broadcasts, selected):
     out_dir = config.get("output_dir", "./downloads")
     parts.append(f"[dim]Output: {out_dir}[/dim]")
     if broadcasts:
-        parts.append(f"[cyan]{len(broadcasts)} broadcasts loaded[/cyan]")
+        parts.append(f"[cyan]{len(broadcasts)} loaded[/cyan]")
     if selected:
-        parts.append(f"[bold]{len(selected)} selected[/bold]")
+        parts.append(f"[bold yellow]{len(selected)} selected[/bold yellow]")
     console.print("  ".join(parts))
+
+    # Show compact list of selected broadcasts
+    if show_selected_list and selected:
+        console.print()
+        # Count by venue and day
+        venue_counts = {}
+        day_counts = {}
+        for bc in selected:
+            v = bc["_venue"]
+            d = bc.get("_day", "?")
+            venue_counts[v] = venue_counts.get(v, 0) + 1
+            day_counts[d] = day_counts.get(d, 0) + 1
+
+        venue_str = ", ".join(f"{v}: {c}" for v, c in venue_counts.items())
+        day_str = ", ".join(f"{d}: {c}" for d, c in sorted(day_counts.items(),
+            key=lambda x: ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].index(x[0])
+            if x[0] in ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"] else 99))
+
+        console.print(Panel(
+            f"[bold]Selected broadcasts ({len(selected)})[/bold]\n"
+            f"[dim]Venues: {venue_str}[/dim]\n"
+            f"[dim]Days: {day_str}[/dim]\n"
+            f"[dim]Date range: {selected[0]['_date']} to {selected[-1]['_date']}[/dim]",
+            border_style="yellow",
+            title="Selection",
+        ))
+
     console.print()
 
 
@@ -876,7 +968,7 @@ def main():
     selected = []
 
     while True:
-        draw_header(config, broadcasts, selected)
+        draw_header(config, broadcasts, selected, show_selected_list=len(selected) > 0)
 
         has_list = len(broadcasts) > 0
         has_selection = len(selected) > 0
@@ -885,6 +977,7 @@ def main():
         if has_list:
             choices.append(f"Select from {len(broadcasts)} broadcasts")
         if has_selection:
+            choices.append(f"View {len(selected)} selected broadcasts")
             choices.append(f"Download {len(selected)} selected")
             choices.append(f"Verify {len(selected)} selected")
             choices.append(f"Delete {len(selected)} selected")
@@ -905,8 +998,10 @@ def main():
 
         elif "Select from" in choice:
             selected = select_broadcasts(broadcasts)
-            if selected:
-                console.print(f"\n[bold]{len(selected)} broadcasts selected[/bold]")
+
+        elif "View" in choice and "selected" in choice:
+            # Paginated view of selected broadcasts
+            view_broadcasts_paged(selected)
 
         elif "Download" in choice:
             action_download(selected, auth, config)
