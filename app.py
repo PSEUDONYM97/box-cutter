@@ -291,9 +291,29 @@ sort_map = {"Date": "_date", "Name": "_name", "Venue": "_venue", "Duration": "_d
 sort_key = sort_map[sort_by]
 filtered = sorted(filtered, key=lambda bc: bc.get(sort_key, ""))
 
+# Select all / none toggle
+if "select_default" not in st.session_state:
+    st.session_state.select_default = True
+
+scol1, scol2, scol3 = st.columns([1, 1, 6])
+with scol1:
+    if st.button("Select All", key="sel_all"):
+        st.session_state.select_default = True
+        # Force data_editor to reset by clearing its key
+        if "broadcast_table" in st.session_state:
+            del st.session_state["broadcast_table"]
+        st.rerun()
+with scol2:
+    if st.button("Select None", key="sel_none"):
+        st.session_state.select_default = False
+        if "broadcast_table" in st.session_state:
+            del st.session_state["broadcast_table"]
+        st.rerun()
+
 # Build dataframe for display
+default_select = st.session_state.select_default
 df = pd.DataFrame([{
-    "Select": True,
+    "Select": default_select,
     "Date": bc["_date"],
     "Name": bc["_name"],
     "Venue": bc["_venue"],
@@ -312,7 +332,7 @@ st.caption(f"Showing {len(filtered)} of {len(broadcasts)} broadcasts")
 edited_df = st.data_editor(
     df,
     column_config={
-        "Select": st.column_config.CheckboxColumn("Select", default=True),
+        "Select": st.column_config.CheckboxColumn("Select", default=default_select),
         "ID": None,  # hidden
         "Channel ID": st.column_config.TextColumn("Channel ID", width="small"),
     },
