@@ -506,53 +506,64 @@ def select_broadcasts(broadcasts):
 
 
 # ---------------------------------------------------------------------------
+# Non-blocking keyboard input (for dynamic speed control)
+# ---------------------------------------------------------------------------
+
+def _get_key():
+    """Non-blocking key read. Returns character or None."""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            if msvcrt.kbhit():
+                ch = msvcrt.getch()
+                return ch.decode("utf-8", errors="ignore")
+        else:
+            import select
+            import tty
+            import termios
+            old = termios.tcgetattr(sys.stdin)
+            try:
+                tty.setcbreak(sys.stdin.fileno())
+                if select.select([sys.stdin], [], [], 0)[0]:
+                    return sys.stdin.read(1)
+            finally:
+                termios.tcsetattr(sys.stdin, termios.TCSADRAIN, old)
+    except Exception:
+        pass
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------
 
 def action_download(selected, auth, config, skip_prompts=False, speed_override=None):
-    """Download selected broadcasts as MP4."""
+    """Download selected broadcasts as MP4 with dynamic speed control."""
     output_dir = config.get("output_dir", "./downloads").strip().strip('"').strip("'")
 
-    if skip_prompts and speed_override:
-        speed = speed_override
+    # Start at remembered speed (or medium), adjustable during download
+    if speed_override:
+        initial_workers = boxcast.SPEED_PROFILES.get(speed_override, 5)
     else:
-        # Use remembered speed, default to medium
         last_speed = config.get("last_speed", "medium")
-        speed_map = {"low": "low (2 parallel)", "medium": "medium (5 parallel)",
-                     "max": "max (10 parallel)"}
-        default_label = speed_map.get(last_speed, "medium (5 parallel)")
-        speed_choice = questionary.select(
-            "Download speed:",
-            choices=["low (2 parallel)", "medium (5 parallel)", "max (10 parallel)"],
-            default=default_label,
-        ).ask()
-        if speed_choice is None:
-            return
-        speed = speed_choice.split(" ")[0]
-        # Remember for next time
-        config["last_speed"] = speed
-        boxcast.save_config(config)
-
-    workers = boxcast.SPEED_PROFILES.get(speed, 5)
+        initial_workers = boxcast.SPEED_PROFILES.get(last_speed, 5)
 
     output_path = Path(output_dir)
     output_path.mkdir(parents=True, exist_ok=True)
 
     total = len(selected)
+
+    # Concurrency semaphore - controls how many downloads run simultaneously
+    # Main thread adjusts this via acquire/release based on key input
+    concurrency = threading.Semaphore(initial_workers)
+    current_workers = [initial_workers]  # mutable for closure access
+    speed_label = {1: "1", 2: "low(2)", 3: "3", 4: "4", 5: "med(5)",
+                   6: "6", 7: "7", 8: "8", 9: "9", 10: "max(10)"}
+
     console.print(f"\n[bold]Downloading {total} broadcasts to {output_path.resolve()}[/bold]")
-    console.print(f"[dim]Speed: {speed} ({workers} parallel) | Ctrl+C to stop[/dim]\n")
+    console.print(f"[dim]Speed: {current_workers[0]} parallel | "
+                  f"Press + to speed up, - to slow down | Ctrl+C to stop[/dim]\n")
 
-    # Prepare file list
-    session = auth.session()
-    taken = set()
-    work = []
-    for bc in selected:
-        venue = bc["_venue"]
-        filepath = boxcast.resolve_filepath(output_path, bc, venue, taken, config)
-        work.append({"bc": bc, "venue": venue, "filepath": filepath,
-                     "name": bc["_name"]})
-
-    # All phases use a single Progress display that updates in place
     session = auth.session()
     taken = set()
     work = []
@@ -630,10 +641,18 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
         overall_task = progress.add_task(
             "[bold white]Overall", total=downloadable)
 
+        # Speed control task - shows current speed in progress display
+        speed_task = progress.add_task(
+            f"[dim]Speed: {current_workers[0]} parallel  (+ faster / - slower)[/dim]",
+            total=None)
+
         def do_download(w, url):
             nonlocal downloaded_count
             fp = w["filepath"]
             name = w["name"]
+
+            # Acquire semaphore slot - blocks if at concurrency limit
+            concurrency.acquire()
 
             with dl_lock:
                 tid = progress.add_task(f"  {name}", total=0, visible=True)
@@ -661,6 +680,8 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
                                     completed=total_bytes)
                     downloaded_count += 1
                     progress.update(overall_task, completed=downloaded_count)
+
+                concurrency.release()
                 return True
 
             except Exception as e:
@@ -669,9 +690,11 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
                                     description=f"  [red]{name} FAILED[/red]")
                     downloaded_count += 1
                     progress.update(overall_task, completed=downloaded_count)
+                concurrency.release()
                 return False
 
-        pool = ThreadPoolExecutor(max_workers=workers)
+        # Pool always has max threads, semaphore controls actual concurrency
+        pool = ThreadPoolExecutor(max_workers=10)
         futures = {}
 
         for w, url in ready:
@@ -731,14 +754,42 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
                 del futures[f]
 
             if pending or futures:
-                time.sleep(2)
+                # Check for speed adjustment keypresses during wait
+                for _ in range(10):  # check 10 times over 2 seconds
+                    key = _get_key()
+                    if key in ("+", "=", "]"):
+                        old = current_workers[0]
+                        if old < 10:
+                            current_workers[0] = old + 1
+                            concurrency.release()  # add a permit
+                            label = speed_label.get(current_workers[0], str(current_workers[0]))
+                            progress.update(speed_task,
+                                description=f"[dim]Speed: {label}  (+ faster / - slower)[/dim]")
+                    elif key in ("-", "_", "["):
+                        old = current_workers[0]
+                        if old > 1:
+                            current_workers[0] = old - 1
+                            concurrency.acquire(blocking=False)  # remove a permit
+                            label = speed_label.get(current_workers[0], str(current_workers[0]))
+                            progress.update(speed_task,
+                                description=f"[dim]Speed: {label}  (+ faster / - slower)[/dim]")
+                    time.sleep(0.2)
 
         pool.shutdown(wait=True)
 
         progress.update(overall_task,
                         description=f"[bold green]Complete")
 
-    # Summary (prints after progress clears)
+    # Remember final speed for next run
+    for spd, count in boxcast.SPEED_PROFILES.items():
+        if count == current_workers[0]:
+            config["last_speed"] = spd
+            break
+    else:
+        config["last_speed"] = "medium"
+    boxcast.save_config(config)
+
+    # Summary
     success = downloaded_count - failed
     console.print(Panel(
         f"[green]Downloaded: {success}[/green]  |  "
