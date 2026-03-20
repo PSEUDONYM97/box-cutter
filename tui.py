@@ -54,7 +54,9 @@ def prompt_date(label, default=""):
 
 
 def ensure_connected():
-    """Load config and authenticate. Returns (auth, config) or exits."""
+    """Load config and authenticate with visual feedback. Returns (auth, config)."""
+    from rich.status import Status
+
     config = boxcast.load_config()
     api_key = config.get("api_key", "")
 
@@ -67,15 +69,22 @@ def ensure_connected():
         config["api_key"] = api_key
         boxcast.save_config(config)
 
-    console.print("Authenticating...", end=" ")
-    try:
-        auth = boxcast.BoxCastAuth.from_api_key(api_key)
-        auth.get_token()
-        console.print("[green]Connected.[/green]\n")
-        return auth, config
-    except Exception as e:
-        console.print(f"[red]Failed: {e}[/red]")
-        sys.exit(1)
+    with Status("[bold]Requesting auth token from BoxCast...", console=console) as status:
+        try:
+            auth = boxcast.BoxCastAuth.from_api_key(api_key)
+            status.update("[bold]Authenticating with BoxCast API...")
+            auth.get_token()
+            remaining = int(auth.token_expiry - time.time())
+            status.update("[bold]Verifying connection...")
+            time.sleep(0.3)  # brief pause so user sees the steps
+        except Exception as e:
+            console.print(f"\n[red]Authentication failed: {e}[/red]")
+            console.print("[dim]Check your API key in Settings or re-run setup.[/dim]")
+            sys.exit(1)
+
+    console.print(f"[green]Connected to BoxCast API[/green] "
+                  f"[dim](token valid for {remaining // 60}m)[/dim]\n")
+    return auth, config
 
 
 def fetch_and_display(auth, config):
