@@ -449,22 +449,47 @@ with action_tab_dl:
                           state="complete")
 
         # Phase 2+3: Download (parallel) + Poll pending
-        download_queue = list(ready)  # (work_item, url) tuples
+        download_queue = list(ready)
+
+        # Shared progress dict - worker threads write, main thread reads
+        dl_progress = {}  # name -> {downloaded, total, speed, status}
         dl_lock = threading.Lock()
-        dl_results = {}  # index -> {status, size_mb, error}
 
         def do_download(w, url):
             fp = w["filepath"]
             name = w["name"]
+            with dl_lock:
+                dl_progress[name] = {"downloaded": 0, "total": 0,
+                                     "speed": 0, "status": "connecting"}
             try:
                 resp = requests.get(url, stream=True)
                 resp.raise_for_status()
+                total_bytes = int(resp.headers.get("content-length", 0))
+                downloaded = 0
+                start_time = time.time()
+
+                with dl_lock:
+                    dl_progress[name]["total"] = total_bytes
+                    dl_progress[name]["status"] = "downloading"
+
                 with open(fp, "wb") as fh:
                     for chunk in resp.iter_content(chunk_size=65536):
                         fh.write(chunk)
-                size_mb = f"{fp.stat().st_size / 1048576:.1f}"
-                return {"name": name, "status": "downloaded", "size": size_mb}
+                        downloaded += len(chunk)
+                        elapsed = time.time() - start_time
+                        speed = downloaded / elapsed if elapsed > 0 else 0
+                        with dl_lock:
+                            dl_progress[name]["downloaded"] = downloaded
+                            dl_progress[name]["speed"] = speed
+
+                size_mb = fp.stat().st_size / 1048576
+                with dl_lock:
+                    dl_progress[name]["status"] = "complete"
+                return {"name": name, "status": "downloaded",
+                        "size": f"{size_mb:.1f}"}
             except Exception as e:
+                with dl_lock:
+                    dl_progress[name]["status"] = f"failed"
                 return {"name": name, "status": f"failed: {e}", "size": ""}
 
         with st.status(f"Phase 2: Downloading ({workers} parallel)...",
@@ -472,11 +497,13 @@ with action_tab_dl:
             pool = ThreadPoolExecutor(max_workers=workers)
             active_futures = {}
 
-            # Submit ready downloads
             for w, url in download_queue:
                 active_futures[pool.submit(do_download, w, url)] = w["name"]
 
-            # Poll pending exports
+            # Live status display
+            live_display = st.empty()
+            completed_display = st.empty()
+
             poll_start = time.time()
             while pending or active_futures:
                 if time.time() - poll_start > 1800:
@@ -490,9 +517,6 @@ with action_tab_dl:
                     completed += 1
                     if "failed" in r["status"]:
                         failed += 1
-                        st.write(f"  FAILED: {r['name']} -- {r['status']}")
-                    else:
-                        st.write(f"  Downloaded: {r['name']} ({r['size']} MB)")
                     results.append(r)
                     del active_futures[f]
 
@@ -500,6 +524,51 @@ with action_tab_dl:
                     min(0.3 + (completed / total) * 0.7, 1.0),
                     text=f"{completed}/{total} complete"
                 )
+
+                # Build live status text
+                with dl_lock:
+                    lines = []
+                    for name, p in dl_progress.items():
+                        if p["status"] == "downloading":
+                            dl_mb = p["downloaded"] / 1048576
+                            tot_mb = p["total"] / 1048576 if p["total"] else 0
+                            speed_mbs = p["speed"] / 1048576
+                            pct = int(p["downloaded"] * 100 / p["total"]) if p["total"] else 0
+                            if tot_mb:
+                                lines.append(
+                                    f"  **{name}** -- {pct}% "
+                                    f"({dl_mb:.0f}/{tot_mb:.0f} MB) "
+                                    f"@ {speed_mbs:.1f} MB/s"
+                                )
+                            else:
+                                lines.append(
+                                    f"  **{name}** -- {dl_mb:.0f} MB "
+                                    f"@ {speed_mbs:.1f} MB/s"
+                                )
+                        elif p["status"] == "connecting":
+                            lines.append(f"  **{name}** -- connecting...")
+                        elif p["status"] == "complete":
+                            pass  # handled below
+                        elif p["status"] == "failed":
+                            lines.append(f"  **{name}** -- :red[FAILED]")
+
+                if lines:
+                    live_display.markdown("\n\n".join(lines))
+                else:
+                    live_display.empty()
+
+                # Show completed files
+                done_lines = []
+                for r in results:
+                    if r not in done_lines:
+                        if "failed" in r["status"]:
+                            done_lines.append(f"  :red[FAILED] {r['name']} -- {r['status']}")
+                        elif r["status"] == "downloaded":
+                            done_lines.append(f"  :green[Done] {r['name']} ({r.get('size', '')} MB)")
+                        else:
+                            done_lines.append(f"  :gray[{r['status']}] {r['name']}")
+                if done_lines:
+                    completed_display.markdown("\n\n".join(done_lines))
 
                 # Poll pending exports
                 if pending:
@@ -516,9 +585,7 @@ with action_tab_dl:
                                 url = data.get("download_url", "")
                                 if url:
                                     active_futures[pool.submit(do_download, w, url)] = w["name"]
-                                    st.write(f"  {w['name']} -- export ready, downloading")
                             elif status == "failed":
-                                st.write(f"  {w['name']} -- export FAILED")
                                 completed += 1
                                 failed += 1
                                 results.append({"name": w["name"], "status": "export failed"})
@@ -527,17 +594,21 @@ with action_tab_dl:
                                 if ":" in status:
                                     try: pct = f" ({status.split(':')[1]}%)"
                                     except: pass
-                                st.write(f"  {w['name']} -- {status}{pct}")
+                                with dl_lock:
+                                    dl_progress[w["name"]] = {
+                                        "downloaded": 0, "total": 0,
+                                        "speed": 0, "status": f"exporting{pct}"
+                                    }
                                 still_pending.append((w, rec_id))
                         except Exception as e:
-                            st.write(f"  {w['name']} -- poll error: {e}")
                             still_pending.append((w, rec_id))
                     pending = still_pending
 
                 if pending or active_futures:
-                    time.sleep(5)
+                    time.sleep(2)
 
             pool.shutdown(wait=True)
+            live_display.empty()
 
             phase2.update(
                 label=f"Complete: {completed - skipped - failed} downloaded, "
@@ -546,9 +617,7 @@ with action_tab_dl:
             )
 
         overall_bar.progress(1.0, text=f"Done: {completed}/{total}")
-        st.balloons() if failed == 0 else None
 
-        # Summary
         st.markdown(f"**Downloaded:** {completed - skipped - failed} | "
                     f"**Skipped:** {skipped} | **Failed:** {failed}")
 
