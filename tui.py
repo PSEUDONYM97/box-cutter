@@ -210,23 +210,22 @@ def select_broadcasts(broadcasts):
 # Actions
 # ---------------------------------------------------------------------------
 
-def action_download(selected, auth, config):
+def action_download(selected, auth, config, skip_prompts=False, speed_override=None):
     """Download selected broadcasts as MP4."""
-    output_dir = config.get("output_dir", "./downloads")
-    new_dir = questionary.text("Output directory:", default=output_dir).ask()
-    if new_dir is None:
-        return
-    output_dir = new_dir
+    output_dir = config.get("output_dir", "./downloads").strip().strip('"').strip("'")
 
-    speed_choice = questionary.select(
-        "Download speed:",
-        choices=["low (2 parallel)", "medium (5 parallel)", "max (10 parallel)"],
-        default="medium (5 parallel)",
-    ).ask()
-    if speed_choice is None:
-        return
+    if skip_prompts and speed_override:
+        speed = speed_override
+    else:
+        speed_choice = questionary.select(
+            "Download speed:",
+            choices=["low (2 parallel)", "medium (5 parallel)", "max (10 parallel)"],
+            default="medium (5 parallel)",
+        ).ask()
+        if speed_choice is None:
+            return
+        speed = speed_choice.split(" ")[0]
 
-    speed = speed_choice.split(" ")[0]
     workers = boxcast.SPEED_PROFILES.get(speed, 5)
 
     output_path = Path(output_dir)
@@ -444,7 +443,7 @@ def action_download(selected, auth, config):
 
 def action_verify(selected, auth, config):
     """Verify selected broadcasts against files on disk."""
-    output_dir = Path(config.get("output_dir", "./downloads"))
+    output_dir = Path(config.get("output_dir", "./downloads").strip().strip('"').strip("'"))
     console.print(f"\n[bold]Verifying against files in {output_dir.resolve()}[/bold]\n")
 
     session = auth.session()
@@ -525,9 +524,42 @@ def action_verify(selected, auth, config):
 
     bad = mismatch + corrupt + missing
     if bad > 0:
-        fix = questionary.confirm(f"Re-download {bad} bad file(s)?", default=False).ask()
+        fix = questionary.confirm(f"Re-download {bad} bad file(s)?", default=True).ask()
         if fix:
-            console.print("[yellow]Run download again on these broadcasts to fix.[/yellow]")
+            # Collect the bad broadcasts and download them directly
+            bad_broadcasts = []
+            for bc in selected:
+                venue = bc["_venue"]
+                found = boxcast.find_existing_file(output_dir, bc, venue, config)
+                if not found:
+                    bad_broadcasts.append(bc)
+                elif found:
+                    # Delete the bad file so download replaces it
+                    local_size = found.stat().st_size
+                    mp4_ok = boxcast.mp4_is_valid(found)
+                    # Re-check if it's actually bad
+                    try:
+                        detail = boxcast.get_broadcast_detail(session, bc["id"])
+                        rec_id = detail.get("recording_id")
+                        if rec_id:
+                            rec = boxcast.api_call("GET",
+                                f"{boxcast.API_BASE}/account/recordings/{rec_id}",
+                                session=session).json()
+                            dl_url = rec.get("download_url", "")
+                            if dl_url:
+                                head = requests.head(dl_url, allow_redirects=True)
+                                cdn_size = int(head.headers.get("Content-Length", 0))
+                                if (cdn_size and local_size != cdn_size) or not mp4_ok:
+                                    found.unlink()
+                                    bad_broadcasts.append(bc)
+                    except:
+                        if not mp4_ok:
+                            found.unlink()
+                            bad_broadcasts.append(bc)
+
+            if bad_broadcasts:
+                action_download(bad_broadcasts, auth, config,
+                                skip_prompts=True, speed_override="medium")
 
 
 def action_delete(selected, auth, config):
@@ -608,7 +640,7 @@ def settings_menu(config):
             val = questionary.text("Output directory:",
                                    default=config.get("output_dir", "./downloads")).ask()
             if val:
-                config["output_dir"] = val
+                config["output_dir"] = val.strip().strip('"').strip("'")
                 boxcast.save_config(config)
                 console.print(f"[green]Saved: {val}[/green]")
 
