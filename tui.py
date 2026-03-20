@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import questionary
 from rich.console import Console
 from rich.table import Table
+from rich.live import Live
 from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, DownloadColumn, TransferSpeedColumn, TimeRemainingColumn
 from rich.panel import Panel
 from rich.text import Text
@@ -104,24 +105,65 @@ def fetch_and_display(auth, config):
         bc["_duration"] = format_duration(dur)
         bc["_channel"] = bc.get("channel_id", "")
 
-    # Display table
-    table = Table(box=box.SIMPLE, show_lines=False)
-    table.add_column("#", style="dim", width=4)
-    table.add_column("Date", width=12)
-    table.add_column("Name", min_width=30)
-    table.add_column("Venue", width=10)
-    table.add_column("Duration", width=8, justify="right")
+    console.print(f"\n[bold]{len(broadcasts)} broadcasts found[/bold]")
 
-    for i, bc in enumerate(broadcasts, 1):
-        venue_style = "cyan" if bc["_venue"] == "NextGen" else ""
-        table.add_row(
-            str(i), bc["_date"], bc["_name"],
-            Text(bc["_venue"], style=venue_style),
-            bc["_duration"]
-        )
+    # Count venues
+    venue_counts = {}
+    for bc in broadcasts:
+        v = bc["_venue"]
+        venue_counts[v] = venue_counts.get(v, 0) + 1
+    venue_summary = ", ".join(f"{v}: {c}" for v, c in venue_counts.items())
+    console.print(f"[dim]{venue_summary}[/dim]\n")
 
-    console.print(f"\n[bold]{len(broadcasts)} broadcasts found[/bold]\n")
-    console.print(table)
+    # Paginated display
+    page_size = 25
+    total_pages = (len(broadcasts) + page_size - 1) // page_size
+    page = 0
+
+    while True:
+        start_idx = page * page_size
+        end_idx = min(start_idx + page_size, len(broadcasts))
+        page_items = broadcasts[start_idx:end_idx]
+
+        table = Table(box=box.SIMPLE, show_lines=False,
+                      title=f"Page {page + 1} of {total_pages}")
+        table.add_column("#", style="dim", width=4)
+        table.add_column("Date", width=12)
+        table.add_column("Name", min_width=30)
+        table.add_column("Venue", width=10)
+        table.add_column("Duration", width=8, justify="right")
+
+        for i, bc in enumerate(page_items, start_idx + 1):
+            venue_style = "cyan" if bc["_venue"] == "NextGen" else ""
+            table.add_row(
+                str(i), bc["_date"], bc["_name"],
+                Text(bc["_venue"], style=venue_style),
+                bc["_duration"]
+            )
+
+        console.print(table)
+
+        if total_pages <= 1:
+            break
+
+        nav_choices = []
+        if page < total_pages - 1:
+            nav_choices.append("Next page")
+        if page > 0:
+            nav_choices.append("Previous page")
+        nav_choices.append("Done viewing")
+
+        nav = questionary.select(
+            f"Showing {start_idx + 1}-{end_idx} of {len(broadcasts)}",
+            choices=nav_choices,
+        ).ask()
+
+        if nav is None or nav == "Done viewing":
+            break
+        elif nav == "Next page":
+            page += 1
+        elif nav == "Previous page":
+            page -= 1
 
     return broadcasts
 
@@ -204,18 +246,38 @@ def action_download(selected, auth, config):
         work.append({"bc": bc, "venue": venue, "filepath": filepath,
                      "name": bc["_name"]})
 
-    # Phase 1: Trigger exports
-    console.print("[bold]Phase 1:[/bold] Getting recording IDs and triggering exports\n")
+    # All phases use a single Progress display that updates in place
+    session = auth.session()
+    taken = set()
+    work = []
+    for bc in selected:
+        venue = bc["_venue"]
+        filepath = boxcast.resolve_filepath(output_path, bc, venue, taken, config)
+        work.append({"bc": bc, "venue": venue, "filepath": filepath,
+                     "name": bc["_name"]})
 
     pending = []
     ready = []
     skipped = 0
     failed = 0
+    file_tasks = {}
+    dl_lock = threading.Lock()
+    downloaded_count = 0
 
-    with Progress(SpinnerColumn(), TextColumn("{task.description}"),
-                  BarColumn(), TextColumn("{task.completed}/{task.total}"),
-                  console=console) as progress:
-        task = progress.add_task("Checking broadcasts", total=total)
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        BarColumn(bar_width=30),
+        DownloadColumn(),
+        TransferSpeedColumn(),
+        TimeRemainingColumn(),
+        console=console,
+        refresh_per_second=4,
+    ) as progress:
+
+        # Phase 1 task
+        phase1_task = progress.add_task(
+            "[bold white]Phase 1: Triggering exports", total=total)
 
         for w in work:
             bc = w["bc"]
@@ -223,9 +285,8 @@ def action_download(selected, auth, config):
             name = w["name"]
 
             if fp.exists() and fp.stat().st_size > 0:
-                progress.console.print(f"  [dim]SKIP[/dim] {name} (already exists)")
                 skipped += 1
-                progress.advance(task)
+                progress.advance(phase1_task)
                 continue
 
             try:
@@ -233,52 +294,35 @@ def action_download(selected, auth, config):
                 detail = boxcast.get_broadcast_detail(session, bc["id"])
                 rec_id = detail.get("recording_id")
                 if not rec_id:
-                    progress.console.print(f"  [dim]SKIP[/dim] {name} (no recording)")
                     skipped += 1
-                    progress.advance(task)
+                    progress.advance(phase1_task)
                     continue
 
                 url = boxcast.check_existing_download(session, rec_id)
                 if url:
-                    progress.console.print(f"  [green]READY[/green] {name}")
                     ready.append((w, url))
                 else:
                     boxcast.trigger_export(session, rec_id)
-                    progress.console.print(f"  [yellow]EXPORT[/yellow] {name}")
                     pending.append((w, rec_id))
             except Exception as e:
-                progress.console.print(f"  [red]FAIL[/red] {name}: {e}")
                 failed += 1
 
-            progress.advance(task)
+            progress.advance(phase1_task)
 
-    console.print(f"\n  {len(ready)} ready, {len(pending)} exporting, "
-                  f"{skipped} skipped, {failed} failed\n")
+        progress.update(phase1_task,
+                        description=f"[bold green]Phase 1 done: "
+                        f"{len(ready)} ready, {len(pending)} exporting, "
+                        f"{skipped} skipped")
 
-    # Phase 2+3: Download with progress bars
-    downloadable = len(ready) + len(pending)
-    if downloadable == 0:
-        console.print("[yellow]Nothing to download.[/yellow]")
-        return
+        # Phase 2: Downloads
+        downloadable = len(ready) + len(pending)
+        if downloadable == 0:
+            progress.update(phase1_task,
+                            description="[yellow]Nothing to download")
+            return
 
-    console.print(f"[bold]Phase 2:[/bold] Downloading ({workers} parallel)\n")
-
-    # Track per-file progress
-    file_tasks = {}  # name -> task_id
-    dl_lock = threading.Lock()
-    downloaded_count = 0
-
-    with Progress(
-        SpinnerColumn(),
-        TextColumn("{task.description}", style="bold"),
-        BarColumn(bar_width=30),
-        DownloadColumn(),
-        TransferSpeedColumn(),
-        TimeRemainingColumn(),
-        console=console,
-    ) as progress:
-
-        overall_task = progress.add_task("[white]Overall", total=downloadable)
+        overall_task = progress.add_task(
+            "[bold white]Overall", total=downloadable)
 
         def do_download(w, url):
             nonlocal downloaded_count
@@ -286,7 +330,7 @@ def action_download(selected, auth, config):
             name = w["name"]
 
             with dl_lock:
-                tid = progress.add_task(f"  {name}", total=0)
+                tid = progress.add_task(f"  {name}", total=0, visible=True)
                 file_tasks[name] = tid
 
             try:
@@ -305,9 +349,9 @@ def action_download(selected, auth, config):
                         with dl_lock:
                             progress.update(tid, completed=downloaded)
 
-                size_mb = fp.stat().st_size / 1048576
                 with dl_lock:
-                    progress.update(tid, description=f"  [green]{name}[/green]",
+                    progress.update(tid,
+                                    description=f"  [green]{name}[/green]",
                                     completed=total_bytes)
                     downloaded_count += 1
                     progress.update(overall_task, completed=downloaded_count)
@@ -315,7 +359,8 @@ def action_download(selected, auth, config):
 
             except Exception as e:
                 with dl_lock:
-                    progress.update(tid, description=f"  [red]{name} FAILED[/red]")
+                    progress.update(tid,
+                                    description=f"  [red]{name} FAILED[/red]")
                     downloaded_count += 1
                     progress.update(overall_task, completed=downloaded_count)
                 return False
@@ -323,15 +368,12 @@ def action_download(selected, auth, config):
         pool = ThreadPoolExecutor(max_workers=workers)
         futures = {}
 
-        # Submit ready downloads
         for w, url in ready:
             futures[pool.submit(do_download, w, url)] = w["name"]
 
-        # Poll pending exports
         poll_start = time.time()
         while pending or futures:
             if time.time() - poll_start > 1800:
-                console.print("[red]Timeout waiting for exports.[/red]")
                 break
 
             # Poll exports
@@ -352,33 +394,33 @@ def action_download(selected, auth, config):
                         elif status == "failed":
                             with dl_lock:
                                 downloaded_count += 1
-                                progress.update(overall_task, completed=downloaded_count)
+                                progress.update(overall_task,
+                                                completed=downloaded_count)
                             failed += 1
                         else:
                             pct = ""
                             if ":" in status:
-                                try: pct = f" ({status.split(':')[1]}%)"
+                                try: pct = status.split(":")[1] + "%"
                                 except: pass
-                            # Show export progress
                             with dl_lock:
                                 if w["name"] not in file_tasks:
                                     tid = progress.add_task(
-                                        f"  [yellow]{w['name']} exporting{pct}[/yellow]",
-                                        total=100)
+                                        f"  [yellow]{w['name']} exporting {pct}[/yellow]",
+                                        total=None)
                                     file_tasks[w["name"]] = tid
                                 else:
-                                    progress.update(file_tasks[w["name"]],
-                                        description=f"  [yellow]{w['name']} exporting{pct}[/yellow]")
+                                    progress.update(
+                                        file_tasks[w["name"]],
+                                        description=f"  [yellow]{w['name']} exporting {pct}[/yellow]")
                             still_pending.append((w, rec_id))
                     except Exception:
                         still_pending.append((w, rec_id))
                 pending = still_pending
 
             # Clean up finished futures
-            done = [f for f in futures if f.done()]
-            for f in done:
-                result = f.result()
-                if not result:
+            done_futs = [f for f in futures if f.done()]
+            for f in done_futs:
+                if not f.result():
                     failed += 1
                 del futures[f]
 
@@ -387,11 +429,17 @@ def action_download(selected, auth, config):
 
         pool.shutdown(wait=True)
 
-    # Summary
+        progress.update(overall_task,
+                        description=f"[bold green]Complete")
+
+    # Summary (prints after progress clears)
     success = downloaded_count - failed
-    console.print(f"\n[bold green]Downloaded: {success}[/bold green] | "
-                  f"[dim]Skipped: {skipped}[/dim] | "
-                  f"[bold red]Failed: {failed}[/bold red]\n")
+    console.print(Panel(
+        f"[green]Downloaded: {success}[/green]  |  "
+        f"[dim]Skipped: {skipped}[/dim]  |  "
+        f"[red]Failed: {failed}[/red]",
+        title="Results", border_style="green" if failed == 0 else "yellow",
+    ))
 
 
 def action_verify(selected, auth, config):
