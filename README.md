@@ -1,6 +1,6 @@
-# BoxCast Broadcast Downloader
+# Box Cutter
 
-Download archived BoxCast broadcasts as MP4 files, automatically named by date and venue.
+Unbox your BoxCast broadcasts. Download, verify, and manage archived broadcasts as MP4 files.
 
 **Built by Jared Williams ([VibeLight Media](https://vibelightmedia.com))**
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Boxcaster - BoxCast Broadcast Archive Tool
+Box Cutter - Unbox your BoxCast broadcasts
 Interactive TUI wrapping the boxcast.py backend.
 Run: python tui.py
 """
 
-APP_NAME = "Boxcaster"
+APP_NAME = "Box Cutter"
 APP_VERSION = "1.0.0"
 
 import sys
@@ -16,7 +16,7 @@ from rich.panel import Panel
 console = Console()
 console.print(Panel(
     f"[bold]{APP_NAME}[/bold] [dim]v{APP_VERSION}[/dim]\n"
-    "[dim]BoxCast Broadcast Archive Tool[/dim]",
+    "[dim]Unbox your BoxCast broadcasts[/dim]",
     border_style="red",
 ))
 console.print("[dim]Loading...[/dim]", end="\r")

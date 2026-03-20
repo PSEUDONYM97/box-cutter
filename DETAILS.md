@@ -1,4 +1,4 @@
-# BoxCast Broadcast Downloader - Technical Reference
+# Box Cutter - Technical Reference
 
 **Built by Jared Williams ([VibeLight Media](https://vibelightmedia.com))**
 Architecture & implementation by Claude (Anthropic)

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-BoxCast Broadcast Downloader
+Box Cutter
 ============================
 Download BoxCast broadcasts as MP4 files, named yyyy-mm-dd-Venue.mp4.
 
@@ -1238,7 +1238,7 @@ def main():
     logger.info(f"--- boxcast.py {__version__} | {' '.join(sys.argv[1:])} ---")
 
     parser = argparse.ArgumentParser(
-        description="BoxCast Broadcast Downloader - download archived broadcasts as MP4",
+        description="Box Cutter - download archived broadcasts as MP4",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--api-key",
