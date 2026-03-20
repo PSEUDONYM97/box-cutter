@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""
+BoxCast Archiver - Interactive TUI
+Guided menus wrapping the boxcast.py backend.
+Run: python tui.py
+"""
+
+import sys
+import time
+import threading
+import requests
+from pathlib import Path
+from datetime import date
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+import questionary
+from rich.console import Console
+from rich.table import Table
+from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, DownloadColumn, TransferSpeedColumn, TimeRemainingColumn
+from rich.panel import Panel
+from rich.text import Text
+from rich import box
+
+import boxcast
+
+console = Console()
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def format_duration(seconds):
+    if not seconds:
+        return "--:--"
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    return f"{h}h{m:02d}m" if h else f"{m}m"
+
+
+def prompt_date(label, default=""):
+    """Prompt for a date in YYYY-MM-DD format."""
+    while True:
+        val = questionary.text(f"{label} (YYYY-MM-DD):", default=default).ask()
+        if val is None:
+            return None  # user cancelled
+        try:
+            from datetime import datetime
+            datetime.strptime(val.strip(), "%Y-%m-%d")
+            return val.strip()
+        except ValueError:
+            console.print("[red]Invalid date format. Use YYYY-MM-DD.[/red]")
+
+
+def ensure_connected():
+    """Load config and authenticate. Returns (auth, config) or exits."""
+    config = boxcast.load_config()
+    api_key = config.get("api_key", "")
+
+    if not api_key:
+        console.print("\n[yellow]No API key found. Let's set one up.[/yellow]\n")
+        api_key = questionary.password("Paste your API key (CLIENT_ID:CLIENT_SECRET):").ask()
+        if not api_key or ":" not in api_key:
+            console.print("[red]Invalid key. Must contain a colon.[/red]")
+            sys.exit(1)
+        config["api_key"] = api_key
+        boxcast.save_config(config)
+
+    console.print("Authenticating...", end=" ")
+    try:
+        auth = boxcast.BoxCastAuth.from_api_key(api_key)
+        auth.get_token()
+        console.print("[green]Connected.[/green]\n")
+        return auth, config
+    except Exception as e:
+        console.print(f"[red]Failed: {e}[/red]")
+        sys.exit(1)
+
+
+def fetch_and_display(auth, config):
+    """Prompt for date range, fetch broadcasts, display table. Returns list."""
+    start = prompt_date("Start date", default="2020-01-01")
+    if not start:
+        return []
+    end = prompt_date("End date", default=str(date.today()))
+    if not end:
+        return []
+
+    console.print(f"\nFetching broadcasts from {start} to {end}...")
+    session = auth.session()
+    broadcasts = boxcast.fetch_broadcasts(session, start, end)
+
+    if not broadcasts:
+        console.print("[yellow]No broadcasts found.[/yellow]")
+        return []
+
+    # Enrich
+    for bc in broadcasts:
+        bc["_venue"] = boxcast.detect_venue(bc, config)
+        bc["_date"] = (bc.get("starts_at", "") or "")[:10]
+        bc["_name"] = bc.get("name", bc["id"])
+        dur = bc.get("recording_duration_seconds", 0) or 0
+        bc["_duration_sec"] = dur
+        bc["_duration"] = format_duration(dur)
+        bc["_channel"] = bc.get("channel_id", "")
+
+    # Display table
+    table = Table(box=box.SIMPLE, show_lines=False)
+    table.add_column("#", style="dim", width=4)
+    table.add_column("Date", width=12)
+    table.add_column("Name", min_width=30)
+    table.add_column("Venue", width=10)
+    table.add_column("Duration", width=8, justify="right")
+
+    for i, bc in enumerate(broadcasts, 1):
+        venue_style = "cyan" if bc["_venue"] == "NextGen" else ""
+        table.add_row(
+            str(i), bc["_date"], bc["_name"],
+            Text(bc["_venue"], style=venue_style),
+            bc["_duration"]
+        )
+
+    console.print(f"\n[bold]{len(broadcasts)} broadcasts found[/bold]\n")
+    console.print(table)
+
+    return broadcasts
+
+
+def select_broadcasts(broadcasts):
+    """Let user filter and select broadcasts. Returns selected list."""
+    if not broadcasts:
+        return []
+
+    # Quick selection
+    choice = questionary.select(
+        "Select broadcasts:",
+        choices=[
+            "All",
+            "Main only",
+            "NextGen only",
+            "Pick individually",
+        ]
+    ).ask()
+
+    if choice is None:
+        return []
+
+    if choice == "All":
+        return broadcasts
+    elif choice == "Main only":
+        return [bc for bc in broadcasts if bc["_venue"] == "Main"]
+    elif choice == "NextGen only":
+        return [bc for bc in broadcasts if bc["_venue"] == "NextGen"]
+    elif choice == "Pick individually":
+        choices = [
+            questionary.Choice(
+                f"{bc['_date']}  {bc['_venue']:8s}  {bc['_name']}",
+                value=bc,
+                checked=True,
+            )
+            for bc in broadcasts
+        ]
+        selected = questionary.checkbox("Select broadcasts:", choices=choices).ask()
+        return selected if selected else []
+
+
+# ---------------------------------------------------------------------------
+# Actions
+# ---------------------------------------------------------------------------
+
+def action_download(selected, auth, config):
+    """Download selected broadcasts as MP4."""
+    output_dir = config.get("output_dir", "./downloads")
+    new_dir = questionary.text("Output directory:", default=output_dir).ask()
+    if new_dir is None:
+        return
+    output_dir = new_dir
+
+    speed_choice = questionary.select(
+        "Download speed:",
+        choices=["low (2 parallel)", "medium (5 parallel)", "max (10 parallel)"],
+        default="medium (5 parallel)",
+    ).ask()
+    if speed_choice is None:
+        return
+
+    speed = speed_choice.split(" ")[0]
+    workers = boxcast.SPEED_PROFILES.get(speed, 5)
+
+    output_path = Path(output_dir)
+    output_path.mkdir(parents=True, exist_ok=True)
+
+    total = len(selected)
+    console.print(f"\n[bold]Downloading {total} broadcasts to {output_path.resolve()}[/bold]")
+    console.print(f"[dim]Speed: {speed} ({workers} parallel) | Ctrl+C to stop[/dim]\n")
+
+    # Prepare file list
+    session = auth.session()
+    taken = set()
+    work = []
+    for bc in selected:
+        venue = bc["_venue"]
+        filepath = boxcast.resolve_filepath(output_path, bc, venue, taken, config)
+        work.append({"bc": bc, "venue": venue, "filepath": filepath,
+                     "name": bc["_name"]})
+
+    # Phase 1: Trigger exports
+    console.print("[bold]Phase 1:[/bold] Getting recording IDs and triggering exports\n")
+
+    pending = []
+    ready = []
+    skipped = 0
+    failed = 0
+
+    with Progress(SpinnerColumn(), TextColumn("{task.description}"),
+                  BarColumn(), TextColumn("{task.completed}/{task.total}"),
+                  console=console) as progress:
+        task = progress.add_task("Checking broadcasts", total=total)
+
+        for w in work:
+            bc = w["bc"]
+            fp = w["filepath"]
+            name = w["name"]
+
+            if fp.exists() and fp.stat().st_size > 0:
+                progress.console.print(f"  [dim]SKIP[/dim] {name} (already exists)")
+                skipped += 1
+                progress.advance(task)
+                continue
+
+            try:
+                auth.refresh_session(session)
+                detail = boxcast.get_broadcast_detail(session, bc["id"])
+                rec_id = detail.get("recording_id")
+                if not rec_id:
+                    progress.console.print(f"  [dim]SKIP[/dim] {name} (no recording)")
+                    skipped += 1
+                    progress.advance(task)
+                    continue
+
+                url = boxcast.check_existing_download(session, rec_id)
+                if url:
+                    progress.console.print(f"  [green]READY[/green] {name}")
+                    ready.append((w, url))
+                else:
+                    boxcast.trigger_export(session, rec_id)
+                    progress.console.print(f"  [yellow]EXPORT[/yellow] {name}")
+                    pending.append((w, rec_id))
+            except Exception as e:
+                progress.console.print(f"  [red]FAIL[/red] {name}: {e}")
+                failed += 1
+
+            progress.advance(task)
+
+    console.print(f"\n  {len(ready)} ready, {len(pending)} exporting, "
+                  f"{skipped} skipped, {failed} failed\n")
+
+    # Phase 2+3: Download with progress bars
+    downloadable = len(ready) + len(pending)
+    if downloadable == 0:
+        console.print("[yellow]Nothing to download.[/yellow]")
+        return
+
+    console.print(f"[bold]Phase 2:[/bold] Downloading ({workers} parallel)\n")
+
+    # Track per-file progress
+    file_tasks = {}  # name -> task_id
+    dl_lock = threading.Lock()
+    downloaded_count = 0
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}", style="bold"),
+        BarColumn(bar_width=30),
+        DownloadColumn(),
+        TransferSpeedColumn(),
+        TimeRemainingColumn(),
+        console=console,
+    ) as progress:
+
+        overall_task = progress.add_task("[white]Overall", total=downloadable)
+
+        def do_download(w, url):
+            nonlocal downloaded_count
+            fp = w["filepath"]
+            name = w["name"]
+
+            with dl_lock:
+                tid = progress.add_task(f"  {name}", total=0)
+                file_tasks[name] = tid
+
+            try:
+                resp = requests.get(url, stream=True)
+                resp.raise_for_status()
+                total_bytes = int(resp.headers.get("content-length", 0))
+
+                with dl_lock:
+                    progress.update(tid, total=total_bytes)
+
+                downloaded = 0
+                with open(fp, "wb") as fh:
+                    for chunk in resp.iter_content(chunk_size=65536):
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        with dl_lock:
+                            progress.update(tid, completed=downloaded)
+
+                size_mb = fp.stat().st_size / 1048576
+                with dl_lock:
+                    progress.update(tid, description=f"  [green]{name}[/green]",
+                                    completed=total_bytes)
+                    downloaded_count += 1
+                    progress.update(overall_task, completed=downloaded_count)
+                return True
+
+            except Exception as e:
+                with dl_lock:
+                    progress.update(tid, description=f"  [red]{name} FAILED[/red]")
+                    downloaded_count += 1
+                    progress.update(overall_task, completed=downloaded_count)
+                return False
+
+        pool = ThreadPoolExecutor(max_workers=workers)
+        futures = {}
+
+        # Submit ready downloads
+        for w, url in ready:
+            futures[pool.submit(do_download, w, url)] = w["name"]
+
+        # Poll pending exports
+        poll_start = time.time()
+        while pending or futures:
+            if time.time() - poll_start > 1800:
+                console.print("[red]Timeout waiting for exports.[/red]")
+                break
+
+            # Poll exports
+            if pending:
+                still_pending = []
+                for w, rec_id in pending:
+                    try:
+                        auth.refresh_session(session)
+                        resp = boxcast.api_call("GET",
+                            f"{boxcast.API_BASE}/account/recordings/{rec_id}",
+                            session=session)
+                        data = resp.json()
+                        status = data.get("download_status", "")
+                        if status == "ready":
+                            url = data.get("download_url", "")
+                            if url:
+                                futures[pool.submit(do_download, w, url)] = w["name"]
+                        elif status == "failed":
+                            with dl_lock:
+                                downloaded_count += 1
+                                progress.update(overall_task, completed=downloaded_count)
+                            failed += 1
+                        else:
+                            pct = ""
+                            if ":" in status:
+                                try: pct = f" ({status.split(':')[1]}%)"
+                                except: pass
+                            # Show export progress
+                            with dl_lock:
+                                if w["name"] not in file_tasks:
+                                    tid = progress.add_task(
+                                        f"  [yellow]{w['name']} exporting{pct}[/yellow]",
+                                        total=100)
+                                    file_tasks[w["name"]] = tid
+                                else:
+                                    progress.update(file_tasks[w["name"]],
+                                        description=f"  [yellow]{w['name']} exporting{pct}[/yellow]")
+                            still_pending.append((w, rec_id))
+                    except Exception:
+                        still_pending.append((w, rec_id))
+                pending = still_pending
+
+            # Clean up finished futures
+            done = [f for f in futures if f.done()]
+            for f in done:
+                result = f.result()
+                if not result:
+                    failed += 1
+                del futures[f]
+
+            if pending or futures:
+                time.sleep(2)
+
+        pool.shutdown(wait=True)
+
+    # Summary
+    success = downloaded_count - failed
+    console.print(f"\n[bold green]Downloaded: {success}[/bold green] | "
+                  f"[dim]Skipped: {skipped}[/dim] | "
+                  f"[bold red]Failed: {failed}[/bold red]\n")
+
+
+def action_verify(selected, auth, config):
+    """Verify selected broadcasts against files on disk."""
+    output_dir = Path(config.get("output_dir", "./downloads"))
+    console.print(f"\n[bold]Verifying against files in {output_dir.resolve()}[/bold]\n")
+
+    session = auth.session()
+    ok = 0
+    mismatch = 0
+    corrupt = 0
+    missing = 0
+
+    table = Table(box=box.SIMPLE)
+    table.add_column("Status", width=10)
+    table.add_column("File", min_width=30)
+    table.add_column("Local", width=10, justify="right")
+    table.add_column("CDN", width=10, justify="right")
+    table.add_column("MP4", width=5)
+
+    with Progress(SpinnerColumn(), TextColumn("{task.description}"),
+                  BarColumn(), TextColumn("{task.completed}/{task.total}"),
+                  console=console) as progress:
+        task = progress.add_task("Verifying", total=len(selected))
+
+        for bc in selected:
+            venue = bc["_venue"]
+            found = boxcast.find_existing_file(output_dir, bc, venue, config)
+
+            if found:
+                local_size = found.stat().st_size
+                local_display = f"{local_size / 1073741824:.2f}G" if local_size > 1073741824 else f"{local_size / 1048576:.0f}M"
+                cdn_size = None
+                cdn_display = "--"
+                mp4_ok = boxcast.mp4_is_valid(found)
+
+                try:
+                    auth.refresh_session(session)
+                    detail = boxcast.get_broadcast_detail(session, bc["id"])
+                    rec_id = detail.get("recording_id")
+                    if rec_id:
+                        rec = boxcast.api_call("GET",
+                            f"{boxcast.API_BASE}/account/recordings/{rec_id}",
+                            session=session).json()
+                        dl_url = rec.get("download_url", "")
+                        if dl_url:
+                            head = requests.head(dl_url, allow_redirects=True)
+                            cdn_size = int(head.headers.get("Content-Length", 0))
+                            cdn_display = f"{cdn_size / 1073741824:.2f}G" if cdn_size > 1073741824 else f"{cdn_size / 1048576:.0f}M"
+                except:
+                    pass
+
+                if cdn_size and local_size == cdn_size and mp4_ok:
+                    table.add_row("[green]OK[/green]", found.name,
+                                  local_display, cdn_display, "[green]Yes[/green]")
+                    ok += 1
+                elif cdn_size and local_size != cdn_size:
+                    pct = int(local_size * 100 / cdn_size) if cdn_size else 0
+                    table.add_row(f"[yellow]PARTIAL {pct}%[/yellow]", found.name,
+                                  f"[yellow]{local_display}[/yellow]", cdn_display,
+                                  "[green]Yes[/green]" if mp4_ok else "[red]No[/red]")
+                    mismatch += 1
+                elif not mp4_ok:
+                    table.add_row("[red]CORRUPT[/red]", found.name,
+                                  local_display, cdn_display, "[red]No[/red]")
+                    corrupt += 1
+                else:
+                    table.add_row("[green]OK[/green]", found.name,
+                                  local_display, cdn_display,
+                                  "[green]Yes[/green]" if mp4_ok else "[dim]?[/dim]")
+                    ok += 1
+            else:
+                expected = boxcast.make_filename(bc, venue, config)
+                table.add_row("[red]MISSING[/red]", expected, "--", "--", "--")
+                missing += 1
+
+            progress.advance(task)
+
+    console.print()
+    console.print(table)
+    console.print(f"\n[green]OK: {ok}[/green] | [yellow]Partial: {mismatch}[/yellow] | "
+                  f"[red]Corrupt: {corrupt}[/red] | [red]Missing: {missing}[/red]\n")
+
+    bad = mismatch + corrupt + missing
+    if bad > 0:
+        fix = questionary.confirm(f"Re-download {bad} bad file(s)?", default=False).ask()
+        if fix:
+            console.print("[yellow]Run download again on these broadcasts to fix.[/yellow]")
+
+
+def action_delete(selected, auth, config):
+    """Delete selected broadcasts from BoxCast."""
+    console.print()
+    console.print(Panel(
+        "[bold red]DANGER ZONE[/bold red]\n\n"
+        "Deleted broadcasts cannot be recovered.\n"
+        "Local downloaded files will NOT be affected.",
+        border_style="red",
+    ))
+
+    console.print(f"\n[bold]{len(selected)} broadcasts will be deleted:[/bold]\n")
+    for bc in selected:
+        console.print(f"  {bc['_date']}  {bc['_venue']:8s}  {bc['_name']}")
+
+    console.print()
+    confirm = questionary.text(
+        f"Type DELETE to permanently remove {len(selected)} broadcasts:"
+    ).ask()
+
+    if confirm != "DELETE":
+        console.print("[dim]Cancelled.[/dim]")
+        return
+
+    session = auth.session()
+    deleted = 0
+    failed = 0
+
+    with Progress(SpinnerColumn(), TextColumn("{task.description}"),
+                  BarColumn(), TextColumn("{task.completed}/{task.total}"),
+                  console=console) as progress:
+        task = progress.add_task("Deleting", total=len(selected))
+
+        for bc in selected:
+            try:
+                auth.refresh_session(session)
+                boxcast.delete_broadcast(session, bc["id"])
+                progress.console.print(f"  [green]Deleted[/green] {bc['_name']}")
+                deleted += 1
+            except Exception as e:
+                progress.console.print(f"  [red]Failed[/red] {bc['_name']}: {e}")
+                failed += 1
+            progress.advance(task)
+
+    console.print(f"\n[green]Deleted: {deleted}[/green] | [red]Failed: {failed}[/red]\n")
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+def settings_menu(config):
+    """Edit configuration."""
+    while True:
+        console.print("\n[bold]Settings[/bold]\n")
+        console.print(f"  API Key:     {config.get('api_key', '')[:8]}...")
+        console.print(f"  Output Dir:  {config.get('output_dir', './downloads')}")
+        console.print(f"  NextGen IDs: {config.get('nextgen_channels', [])}")
+        console.print(f"  Name in file: {config.get('include_broadcast_name', True)}")
+        console.print()
+
+        choice = questionary.select(
+            "Edit:",
+            choices=[
+                "Output directory",
+                "NextGen channel IDs",
+                "Include broadcast name in filename",
+                "Re-enter API key",
+                "Back to main menu",
+            ]
+        ).ask()
+
+        if choice is None or "Back" in choice:
+            return
+
+        if "Output" in choice:
+            val = questionary.text("Output directory:",
+                                   default=config.get("output_dir", "./downloads")).ask()
+            if val:
+                config["output_dir"] = val
+                boxcast.save_config(config)
+                console.print(f"[green]Saved: {val}[/green]")
+
+        elif "NextGen" in choice:
+            current = ", ".join(config.get("nextgen_channels", []))
+            val = questionary.text("NextGen channel IDs (comma-separated):",
+                                   default=current).ask()
+            if val is not None:
+                config["nextgen_channels"] = [c.strip() for c in val.split(",") if c.strip()]
+                boxcast.save_config(config)
+                console.print(f"[green]Saved: {config['nextgen_channels']}[/green]")
+
+        elif "broadcast name" in choice:
+            val = questionary.confirm("Include broadcast name in filename?",
+                                      default=config.get("include_broadcast_name", True)).ask()
+            config["include_broadcast_name"] = val
+            boxcast.save_config(config)
+            console.print(f"[green]Saved: {val}[/green]")
+
+        elif "API key" in choice:
+            val = questionary.password("New API key (CLIENT_ID:SECRET):").ask()
+            if val and ":" in val:
+                config["api_key"] = val
+                boxcast.save_config(config)
+                console.print("[green]Saved.[/green]")
+
+
+# ---------------------------------------------------------------------------
+# Main menu loop
+# ---------------------------------------------------------------------------
+
+def main():
+    console.print(Panel(
+        "[bold]BoxCast Archiver[/bold]\n"
+        "[dim]Download, verify, and manage BoxCast broadcasts[/dim]",
+        border_style="red",
+    ))
+
+    auth, config = ensure_connected()
+    broadcasts = []
+    selected = []
+
+    while True:
+        # Main menu
+        has_list = len(broadcasts) > 0
+        has_selection = len(selected) > 0
+
+        choices = ["Fetch broadcasts"]
+        if has_list:
+            choices.append(f"Select from {len(broadcasts)} broadcasts")
+        if has_selection:
+            choices.append(f"Download {len(selected)} selected")
+            choices.append(f"Verify {len(selected)} selected")
+            choices.append(f"Delete {len(selected)} selected")
+        choices.extend(["Settings", "Quit"])
+
+        choice = questionary.select(
+            "What would you like to do?",
+            choices=choices,
+        ).ask()
+
+        if choice is None or choice == "Quit":
+            console.print("[dim]Goodbye.[/dim]")
+            break
+
+        elif choice == "Fetch broadcasts":
+            broadcasts = fetch_and_display(auth, config)
+            selected = []
+
+        elif "Select from" in choice:
+            selected = select_broadcasts(broadcasts)
+            if selected:
+                console.print(f"\n[bold]{len(selected)} broadcasts selected[/bold]")
+
+        elif "Download" in choice:
+            action_download(selected, auth, config)
+
+        elif "Verify" in choice:
+            action_verify(selected, auth, config)
+
+        elif "Delete" in choice:
+            action_delete(selected, auth, config)
+
+        elif choice == "Settings":
+            settings_menu(config)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        console.print("\n[dim]Interrupted.[/dim]")
+        sys.exit(0)
