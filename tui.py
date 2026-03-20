@@ -374,13 +374,26 @@ def fetch_and_display(auth, config):
 
     console.print(f"\n[bold]{len(broadcasts)} broadcasts found[/bold]")
 
-    # Count venues
+    # Count venues and days
     venue_counts = {}
+    day_counts = {}
     for bc in broadcasts:
         v = bc["_venue"]
+        d = bc["_day"]
         venue_counts[v] = venue_counts.get(v, 0) + 1
+        day_counts[d] = day_counts.get(d, 0) + 1
     venue_summary = ", ".join(f"{v}: {c}" for v, c in venue_counts.items())
-    console.print(f"[dim]{venue_summary}[/dim]\n")
+    non_sun = sum(c for d, c in day_counts.items() if d != "Sun")
+    console.print(f"[dim]Venues: {venue_summary}[/dim]")
+    if non_sun:
+        console.print(f"[yellow]Non-Sundays: {non_sun} (may include special events)[/yellow]")
+    console.print(f"[dim]Date range: {broadcasts[0]['_date']} to {broadcasts[-1]['_date']}[/dim]\n")
+
+    # Ask whether to browse or skip to selection
+    browse = questionary.confirm("Browse the full list?", default=False).ask()
+
+    if not browse:
+        return broadcasts
 
     # Paginated display
     page_size = 25
@@ -591,16 +604,18 @@ def _get_key():
 # Actions
 # ---------------------------------------------------------------------------
 
-def action_download(selected, auth, config, skip_prompts=False, speed_override=None):
+def action_download(selected, auth, config, skip_prompts=False, speed_override=None,
+                    force_prefix="", force_suffix=""):
     """Download selected broadcasts as MP4 with dynamic speed control."""
     output_dir = str(get_output_dir(config))
 
-    # Optional prefix/suffix for this download batch
-    dl_prefix = ""
-    dl_suffix = ""
-    if not skip_prompts:
+    dl_prefix = force_prefix
+    dl_suffix = force_suffix
+
+    # Only prompt if user has used prefix/suffix before and none provided
+    if not skip_prompts and not dl_prefix and not dl_suffix and config.get("has_used_prefix_suffix"):
         customize_name = questionary.confirm(
-            "Add a prefix or suffix to filenames for this batch?", default=False
+            "Add a prefix or suffix to filenames?", default=False
         ).ask()
         if customize_name:
             dl_prefix = (questionary.text("Prefix (blank to skip):").ask() or "").strip()
@@ -666,7 +681,7 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
 
         # Phase 1 task
         phase1_task = progress.add_task(
-            "[bold white]Phase 1: Triggering exports", total=total)
+            "[bold white]Preparing downloads", total=total)
 
         for w in work:
             bc = w["bc"]
@@ -699,8 +714,8 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
             progress.advance(phase1_task)
 
         progress.update(phase1_task,
-                        description=f"[bold green]Phase 1 done: "
-                        f"{len(ready)} ready, {len(pending)} exporting, "
+                        description=f"[bold green]Ready: "
+                        f"{len(ready)} prepared, {len(pending)} generating, "
                         f"{skipped} skipped")
 
         # Phase 2: Downloads
@@ -806,13 +821,13 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
                             with dl_lock:
                                 if w["name"] not in file_tasks:
                                     tid = progress.add_task(
-                                        f"  [yellow]{w['name']} exporting {pct}[/yellow]",
+                                        f"  [yellow]{w['name']} generating {pct}[/yellow]",
                                         total=None)
                                     file_tasks[w["name"]] = tid
                                 else:
                                     progress.update(
                                         file_tasks[w["name"]],
-                                        description=f"  [yellow]{w['name']} exporting {pct}[/yellow]")
+                                        description=f"  [yellow]{w['name']} generating {pct}[/yellow]")
                             still_pending.append((w, rec_id))
                     except Exception:
                         still_pending.append((w, rec_id))
@@ -1312,10 +1327,11 @@ def prompt_action(selected, auth, config):
     if sel_count == 0:
         return None
 
+    dl_choices = [f"Download {sel_count} selected"]
+    dl_choices.append(f"Download with custom filenames")
     choice = questionary.select(
         f"{sel_count} broadcasts selected. What next?",
-        choices=[
-            f"Download {sel_count} selected",
+        choices=dl_choices + [
             f"Verify {sel_count} selected",
             f"Delete {sel_count} selected",
             "Review selected rows",
@@ -1326,6 +1342,15 @@ def prompt_action(selected, auth, config):
 
     if choice is None or "Back" in choice:
         return "back"
+    elif "custom filenames" in choice:
+        dl_prefix = (questionary.text("Prefix (blank to skip):").ask() or "").strip()
+        dl_suffix = (questionary.text("Suffix (blank to skip):").ask() or "").strip()
+        if dl_prefix or dl_suffix:
+            config["has_used_prefix_suffix"] = True
+            boxcast.save_config(config)
+        action_download(selected, auth, config,
+                        force_prefix=dl_prefix, force_suffix=dl_suffix)
+        return "download"
     elif "Download" in choice:
         action_download(selected, auth, config)
         return "download"
