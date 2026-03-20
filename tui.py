@@ -347,9 +347,40 @@ def fetch_and_display(auth, config):
     if not start or not end:
         return []
 
-    console.print(f"\nFetching broadcasts from {start} to {end}...")
     session = auth.session()
-    broadcasts = boxcast.fetch_broadcasts(session, start, end)
+
+    # Fetch with live counter so user sees progress
+    from rich.status import Status
+    broadcasts = []
+    page = 0
+    start_iso = f"{start}T00:00:00Z"
+    end_iso = f"{end}T23:59:59Z"
+    import json as _json
+
+    with Status(f"[bold]Fetching broadcasts...", console=console) as status:
+        while True:
+            resp = boxcast.api_call("GET", f"{boxcast.API_BASE}/account/broadcasts",
+                                   session=session, params={
+                                       "q": f"starts_at:[{start_iso} TO {end_iso}]",
+                                       "s": "starts_at",
+                                       "l": boxcast.PAGE_SIZE,
+                                       "p": page,
+                                   })
+            batch = resp.json()
+            if not batch:
+                break
+            broadcasts.extend(batch)
+            status.update(f"[bold]Fetching broadcasts... {len(broadcasts)} found so far")
+
+            pag_header = resp.headers.get("X-Pagination")
+            if pag_header:
+                pag = _json.loads(pag_header)
+                if pag.get("next") is not None:
+                    page = pag["next"]
+                else:
+                    break
+            else:
+                break
 
     if not broadcasts:
         console.print("[yellow]No broadcasts found.[/yellow]")
