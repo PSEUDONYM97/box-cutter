@@ -6,25 +6,34 @@ Run: python tui.py
 """
 
 import sys
+
+# Instant startup - show banner before slow imports
+from rich.console import Console
+from rich.panel import Panel
+console = Console()
+console.print(Panel(
+    "[bold]BoxCast Archiver[/bold]\n"
+    "[dim]Download, verify, and manage BoxCast broadcasts[/dim]",
+    border_style="red",
+))
+console.print("[dim]Loading...[/dim]", end="\r")
+
 import time
 import threading
 import requests
 from pathlib import Path
-from datetime import date
+from datetime import date, timedelta
+from dateutil.relativedelta import relativedelta
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import questionary
-from rich.console import Console
 from rich.table import Table
 from rich.live import Live
 from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, DownloadColumn, TransferSpeedColumn, TimeRemainingColumn
-from rich.panel import Panel
 from rich.text import Text
 from rich import box
 
 import boxcast
-
-console = Console()
 
 
 # ---------------------------------------------------------------------------
@@ -39,18 +48,56 @@ def format_duration(seconds):
     return f"{h}h{m:02d}m" if h else f"{m}m"
 
 
-def prompt_date(label, default=""):
-    """Prompt for a date in YYYY-MM-DD format."""
-    while True:
-        val = questionary.text(f"{label} (YYYY-MM-DD):", default=default).ask()
-        if val is None:
-            return None  # user cancelled
-        try:
-            from datetime import datetime
-            datetime.strptime(val.strip(), "%Y-%m-%d")
-            return val.strip()
-        except ValueError:
-            console.print("[red]Invalid date format. Use YYYY-MM-DD.[/red]")
+def prompt_date_range():
+    """Prompt for a date range with presets. Returns (start, end) strings or (None, None)."""
+    today = date.today()
+
+    presets = {
+        "Last month":     (today - relativedelta(months=1), today),
+        "Last 3 months":  (today - relativedelta(months=3), today),
+        "Last 6 months":  (today - relativedelta(months=6), today),
+        "Year to date":   (today.replace(month=1, day=1), today),
+        "Last 12 months": (today - relativedelta(years=1), today),
+        "Last 2 years":   (today - relativedelta(years=2), today),
+        "Last 5 years":   (today - relativedelta(years=5), today),
+        "Everything":     (date(2015, 1, 1), today),
+        "Custom range":   None,
+    }
+
+    choice = questionary.select(
+        "Date range:",
+        choices=list(presets.keys()),
+        default="Last 12 months",
+    ).ask()
+
+    if choice is None:
+        return None, None
+
+    if choice == "Custom range":
+        while True:
+            start = questionary.text("Start date (YYYY-MM-DD):", default="2020-01-01").ask()
+            if start is None:
+                return None, None
+            try:
+                from datetime import datetime
+                datetime.strptime(start.strip(), "%Y-%m-%d")
+                break
+            except ValueError:
+                console.print("[red]Invalid format. Use YYYY-MM-DD.[/red]")
+        while True:
+            end = questionary.text("End date (YYYY-MM-DD):", default=str(today)).ask()
+            if end is None:
+                return None, None
+            try:
+                from datetime import datetime
+                datetime.strptime(end.strip(), "%Y-%m-%d")
+                break
+            except ValueError:
+                console.print("[red]Invalid format. Use YYYY-MM-DD.[/red]")
+        return start.strip(), end.strip()
+
+    start, end = presets[choice]
+    return str(start), str(end)
 
 
 def ensure_connected():
@@ -89,11 +136,8 @@ def ensure_connected():
 
 def fetch_and_display(auth, config):
     """Prompt for date range, fetch broadcasts, display table. Returns list."""
-    start = prompt_date("Start date", default="2020-01-01")
-    if not start:
-        return []
-    end = prompt_date("End date", default=str(date.today()))
-    if not end:
+    start, end = prompt_date_range()
+    if not start or not end:
         return []
 
     console.print(f"\nFetching broadcasts from {start} to {end}...")
@@ -461,12 +505,12 @@ def action_verify(selected, auth, config):
     corrupt = 0
     missing = 0
 
-    table = Table(box=box.SIMPLE)
-    table.add_column("Status", width=10)
-    table.add_column("File", min_width=30)
-    table.add_column("Local", width=10, justify="right")
-    table.add_column("CDN", width=10, justify="right")
-    table.add_column("MP4", width=5)
+    table = Table(box=box.SIMPLE, expand=True)
+    table.add_column("Status", width=12)
+    table.add_column("File", ratio=3)
+    table.add_column("Local Size", width=12, justify="right")
+    table.add_column("CDN Size", width=12, justify="right")
+    table.add_column("MP4 Valid", width=10, justify="center")
 
     with Progress(SpinnerColumn(), TextColumn("{task.description}"),
                   BarColumn(), TextColumn("{task.completed}/{task.total}"),
@@ -682,12 +726,6 @@ def settings_menu(config):
 # ---------------------------------------------------------------------------
 
 def main():
-    console.print(Panel(
-        "[bold]BoxCast Archiver[/bold]\n"
-        "[dim]Download, verify, and manage BoxCast broadcasts[/dim]",
-        border_style="red",
-    ))
-
     auth, config = ensure_connected()
     broadcasts = []
     selected = []
