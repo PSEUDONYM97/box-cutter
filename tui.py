@@ -217,6 +217,7 @@ def fetch_and_display(auth, config):
         return []
 
     # Enrich
+    DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     for bc in broadcasts:
         bc["_venue_raw"] = boxcast.detect_venue(bc, config)
         bc["_venue"] = venue_display(bc["_venue_raw"], config)
@@ -226,6 +227,13 @@ def fetch_and_display(auth, config):
         bc["_duration_sec"] = dur
         bc["_duration"] = format_duration(dur)
         bc["_channel"] = bc.get("channel_id", "")
+        # Day of week
+        try:
+            from datetime import datetime
+            dt = datetime.strptime(bc["_date"], "%Y-%m-%d")
+            bc["_day"] = DAYS[dt.weekday()]
+        except:
+            bc["_day"] = "?"
 
     console.print(f"\n[bold]{len(broadcasts)} broadcasts found[/bold]")
 
@@ -251,14 +259,18 @@ def fetch_and_display(auth, config):
                       title=f"Page {page + 1} of {total_pages}")
         table.add_column("#", style="dim", width=4)
         table.add_column("Date", width=12)
+        table.add_column("Day", width=5)
         table.add_column("Name", min_width=30)
         table.add_column("Venue", width=10)
         table.add_column("Duration", width=8, justify="right")
 
         for i, bc in enumerate(page_items, start_idx + 1):
-            venue_style = "cyan" if bc["_venue"] == "NextGen" else ""
+            venue_style = "cyan" if bc["_venue_raw"] == "NextGen" else ""
+            day_style = "dim" if bc["_day"] == "Sun" else "yellow bold"
             table.add_row(
-                str(i), bc["_date"], bc["_name"],
+                str(i), bc["_date"],
+                Text(bc["_day"], style=day_style),
+                bc["_name"],
                 Text(bc["_venue"], style=venue_style),
                 bc["_duration"]
             )
@@ -296,13 +308,29 @@ def select_broadcasts(broadcasts):
         return []
 
     # Quick selection
-    # Build venue filter options from what's actually in the data
     venues = sorted(set(bc["_venue"] for bc in broadcasts))
-    venue_choices = ["All"] + [f"{v} only" for v in venues] + ["Pick individually"]
+    days_in_data = sorted(set(bc["_day"] for bc in broadcasts),
+                          key=lambda d: ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].index(d)
+                          if d in ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"] else 99)
+
+    # Count non-Sunday broadcasts
+    non_sunday = [bc for bc in broadcasts if bc["_day"] != "Sun"]
+    sunday_count = len(broadcasts) - len(non_sunday)
+
+    filter_choices = [
+        "All",
+        f"Sundays only ({sunday_count})",
+    ]
+    if non_sunday:
+        filter_choices.append(f"Non-Sundays only ({len(non_sunday)}) -- special events, funerals, CR, etc.")
+    for v in venues:
+        count = sum(1 for bc in broadcasts if bc["_venue"] == v)
+        filter_choices.append(f"{v} only ({count})")
+    filter_choices.append("Pick individually")
 
     choice = questionary.select(
         "Select broadcasts:",
-        choices=venue_choices,
+        choices=filter_choices,
     ).ask()
 
     if choice is None:
@@ -310,10 +338,14 @@ def select_broadcasts(broadcasts):
 
     if choice == "All":
         return broadcasts
+    elif "Sundays only" in choice:
+        return [bc for bc in broadcasts if bc["_day"] == "Sun"]
+    elif "Non-Sundays only" in choice:
+        return non_sunday
     elif choice == "Pick individually":
         choices = [
             questionary.Choice(
-                f"{bc['_date']}  {bc['_venue']:8s}  {bc['_name']}",
+                f"{bc['_date']} {bc['_day']}  {bc['_venue']:8s}  {bc['_name']}",
                 value=bc,
                 checked=True,
             )
@@ -322,8 +354,8 @@ def select_broadcasts(broadcasts):
         selected = questionary.checkbox("Select broadcasts:", choices=choices).ask()
         return selected if selected else []
     else:
-        # Venue filter - strip " only" suffix
-        venue_name = choice.replace(" only", "")
+        # Venue filter - extract venue name before " only"
+        venue_name = choice.split(" only")[0]
         return [bc for bc in broadcasts if bc["_venue"] == venue_name]
 
 
