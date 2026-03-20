@@ -59,10 +59,11 @@ def animate_logo():
     term_width = console.size.width
     logo_width = max(len(line) for line in LOGO_LINES)
 
-    # Start off-screen left, slide right
-    # We crop from the right side (handle) and show the left side (blade)
+    # Slide from off-screen left to right side of terminal
+    # End position: push logo toward the right, leaving blade visible
+    right_margin = max(0, term_width - logo_width - 4)
     start_offset = -logo_width
-    end_offset = 0
+    end_offset = right_margin
     total_frames = 30
     frame_delay = 0.02
 
@@ -89,9 +90,12 @@ def animate_logo():
             live.update(display)
             time.sleep(frame_delay)
 
-    # Final static render
+    # Final static render at end position
     for line in LOGO_LINES:
-        console.print(f"[bold white]{line[:term_width]}[/bold white]")
+        padded = " " * end_offset + line
+        console.print(f"[bold white]{padded[:term_width]}[/bold white]")
+
+    return end_offset
 
 
 animate_logo()
@@ -512,14 +516,22 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
     if skip_prompts and speed_override:
         speed = speed_override
     else:
+        # Use remembered speed, default to medium
+        last_speed = config.get("last_speed", "medium")
+        speed_map = {"low": "low (2 parallel)", "medium": "medium (5 parallel)",
+                     "max": "max (10 parallel)"}
+        default_label = speed_map.get(last_speed, "medium (5 parallel)")
         speed_choice = questionary.select(
             "Download speed:",
             choices=["low (2 parallel)", "medium (5 parallel)", "max (10 parallel)"],
-            default="medium (5 parallel)",
+            default=default_label,
         ).ask()
         if speed_choice is None:
             return
         speed = speed_choice.split(" ")[0]
+        # Remember for next time
+        config["last_speed"] = speed
+        boxcast.save_config(config)
 
     workers = boxcast.SPEED_PROFILES.get(speed, 5)
 
@@ -1188,6 +1200,78 @@ def draw_header(config, broadcasts, selected, show_selected_list=False):
     console.print()
 
 
+def prompt_action(selected, auth, config):
+    """After selection exists, prompt for immediate action. Returns action taken or None."""
+    sel_count = len(selected)
+    if sel_count == 0:
+        return None
+
+    choice = questionary.select(
+        f"{sel_count} broadcasts selected. What next?",
+        choices=[
+            f"Download {sel_count} selected",
+            f"Verify {sel_count} selected",
+            f"Delete {sel_count} selected",
+            "Review selected rows",
+            "Change selection",
+            "Back to main menu",
+        ],
+    ).ask()
+
+    if choice is None or "Back" in choice:
+        return "back"
+    elif "Download" in choice:
+        action_download(selected, auth, config)
+        return "download"
+    elif "Verify" in choice:
+        action_verify(selected, auth, config)
+        return "verify"
+    elif "Delete" in choice:
+        action_delete(selected, auth, config)
+        return "delete"
+    elif "Review" in choice:
+        view_broadcasts_paged(selected)
+        return "review"
+    elif "Change" in choice:
+        return "reselect"
+    return None
+
+
+def post_action_prompt(action_name, selected, auth, config, broadcasts):
+    """After an action completes, offer contextual next steps."""
+    console.print()
+    choice = questionary.select(
+        "What next?",
+        choices=[
+            f"Verify {len(selected)} selected",
+            f"Download {len(selected)} selected",
+            "Fetch new broadcasts",
+            "Change selection",
+            "Back to main menu",
+        ] if action_name != "verify" else [
+            f"Download {len(selected)} selected",
+            f"Verify again",
+            "Fetch new broadcasts",
+            "Change selection",
+            "Back to main menu",
+        ],
+    ).ask()
+
+    if choice is None or "Back" in choice:
+        return "back"
+    elif "Download" in choice:
+        action_download(selected, auth, config)
+        return "download"
+    elif "Verify" in choice:
+        action_verify(selected, auth, config)
+        return "verify"
+    elif "Fetch" in choice:
+        return "fetch"
+    elif "Change" in choice:
+        return "reselect"
+    return "back"
+
+
 def main():
     auth, config = ensure_connected()
     broadcasts = []
@@ -1199,14 +1283,21 @@ def main():
         has_list = len(broadcasts) > 0
         has_selection = len(selected) > 0
 
-        choices = ["Fetch broadcasts"]
+        # Build menu - separated into sections
+        choices = []
+
+        # Batch section
+        choices.append("Fetch broadcasts")
         if has_list:
             choices.append(f"Select from {len(broadcasts)} broadcasts")
+
+        # Action section (only with selection)
         if has_selection:
-            choices.append(f"View {len(selected)} selected broadcasts")
             choices.append(f"Download {len(selected)} selected")
             choices.append(f"Verify {len(selected)} selected")
             choices.append(f"Delete {len(selected)} selected")
+
+        # App section
         choices.extend(["Settings", "Quit"])
 
         choice = questionary.select(
@@ -1219,15 +1310,70 @@ def main():
             break
 
         elif choice == "Fetch broadcasts":
+            if selected:
+                console.print(f"[dim]Previous selection ({len(selected)} items) will be cleared.[/dim]")
             broadcasts = fetch_and_display(auth, config)
             selected = []
 
+            # Chain: fetch -> select immediately
+            if broadcasts:
+                selected = select_broadcasts(broadcasts)
+
+                # Chain: select -> action immediately
+                if selected:
+                    while True:
+                        result = prompt_action(selected, auth, config)
+                        if result == "reselect":
+                            selected = select_broadcasts(broadcasts)
+                            if not selected:
+                                break
+                            continue
+                        elif result == "review":
+                            continue  # show action menu again
+                        elif result in ("download", "verify", "delete"):
+                            # Post-action next steps
+                            while True:
+                                pa = post_action_prompt(result, selected, auth, config, broadcasts)
+                                if pa == "fetch":
+                                    break  # will trigger fetch on next main loop
+                                elif pa == "reselect":
+                                    selected = select_broadcasts(broadcasts)
+                                    break
+                                elif pa in ("download", "verify", "delete"):
+                                    result = pa
+                                    continue
+                                else:
+                                    break  # back to main menu
+                            break
+                        else:
+                            break  # back to main menu
+
         elif "Select from" in choice:
             selected = select_broadcasts(broadcasts)
-
-        elif "View" in choice and "selected" in choice:
-            # Paginated view of selected broadcasts
-            view_broadcasts_paged(selected)
+            if selected:
+                while True:
+                    result = prompt_action(selected, auth, config)
+                    if result == "reselect":
+                        selected = select_broadcasts(broadcasts)
+                        if not selected:
+                            break
+                        continue
+                    elif result == "review":
+                        continue
+                    elif result in ("download", "verify", "delete"):
+                        while True:
+                            pa = post_action_prompt(result, selected, auth, config, broadcasts)
+                            if pa in ("download", "verify", "delete"):
+                                result = pa
+                                continue
+                            elif pa == "reselect":
+                                selected = select_broadcasts(broadcasts)
+                                break
+                            else:
+                                break
+                        break
+                    else:
+                        break
 
         elif "Download" in choice:
             action_download(selected, auth, config)
