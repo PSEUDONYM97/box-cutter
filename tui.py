@@ -228,7 +228,46 @@ def first_run_setup(config):
     ).ask()
 
     if multiple:
-        console.print("\n[dim]We'll use keywords in broadcast names to sort them.[/dim]\n")
+        # Offer a quick peek at real broadcast names so user knows what to look for
+        peek = questionary.confirm(
+            "Want to see some of your broadcast names first? (quick API scan)",
+            default=True,
+        ).ask()
+
+        if peek:
+            try:
+                from rich.status import Status
+                with Status("[bold]Fetching recent broadcasts...", console=console):
+                    peek_auth = boxcast.BoxCastAuth.from_api_key(config["api_key"])
+                    peek_auth.get_token()
+                    peek_session = peek_auth.session()
+                    from dateutil.relativedelta import relativedelta
+                    today = date.today()
+                    three_months_ago = today - relativedelta(months=3)
+                    peek_broadcasts = boxcast.fetch_broadcasts(
+                        peek_session, str(three_months_ago), str(today))
+
+                if peek_broadcasts:
+                    # Show unique names
+                    names = sorted(set(bc.get("name", "") for bc in peek_broadcasts))
+                    console.print(f"\n[bold]Found {len(peek_broadcasts)} broadcasts. "
+                                  f"Unique names ({len(names)}):[/bold]\n")
+                    for n in names[:30]:
+                        console.print(f"  [dim]-[/dim] {n}")
+                    if len(names) > 30:
+                        console.print(f"  [dim]... and {len(names) - 30} more[/dim]")
+                    console.print()
+                    console.print("[dim]Look for words that identify each location "
+                                  "(e.g. 'NextGen', 'Youth', 'Fellowship').[/dim]\n")
+                else:
+                    console.print("[yellow]No recent broadcasts found. "
+                                  "You can set keywords manually.[/yellow]\n")
+            except Exception as e:
+                console.print(f"[yellow]Couldn't fetch broadcasts: {e}[/yellow]")
+                console.print("[dim]No worries - you can set keywords manually "
+                              "and update them later in Settings.[/dim]\n")
+
+        console.print("[dim]We'll use keywords in broadcast names to sort them.[/dim]\n")
 
         default_venue = questionary.text(
             "What's your main/primary location called?",
