@@ -9,12 +9,11 @@ APP_NAME = "Box Cutter"
 APP_VERSION = "1.0.0"
 
 import sys
+import time
 
 # Instant startup - show banner before slow imports
 from rich.console import Console
 from rich.panel import Panel
-import time
-import sys
 
 # Force UTF-8 on Windows so block characters (█) render correctly
 if sys.platform == "win32":
@@ -106,9 +105,9 @@ console.print("  [dim]Loading...[/dim]", end="\r")
 import threading
 import requests
 from pathlib import Path
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from dateutil.relativedelta import relativedelta
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 
 import questionary
 from rich.table import Table
@@ -119,10 +118,17 @@ from rich import box
 
 import boxcast
 
+WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+def get_output_dir(config):
+    """Get output directory from config, stripping quotes."""
+    return get_output_dir(config)
+
 
 def venue_display(raw_venue, config):
     """Map internal venue name (Main/NextGen) to configured display name."""
@@ -170,7 +176,6 @@ def prompt_date_range():
             if start is None:
                 return None, None
             try:
-                from datetime import datetime
                 datetime.strptime(start.strip(), "%Y-%m-%d")
                 break
             except ValueError:
@@ -180,7 +185,6 @@ def prompt_date_range():
             if end is None:
                 return None, None
             try:
-                from datetime import datetime
                 datetime.strptime(end.strip(), "%Y-%m-%d")
                 break
             except ValueError:
@@ -351,7 +355,6 @@ def fetch_and_display(auth, config):
         return []
 
     # Enrich
-    DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     for bc in broadcasts:
         bc["_venue_raw"] = boxcast.detect_venue(bc, config)
         bc["_venue"] = venue_display(bc["_venue_raw"], config)
@@ -363,9 +366,8 @@ def fetch_and_display(auth, config):
         bc["_channel"] = bc.get("channel_id", "")
         # Day of week
         try:
-            from datetime import datetime
             dt = datetime.strptime(bc["_date"], "%Y-%m-%d")
-            bc["_day"] = DAYS[dt.weekday()]
+            bc["_day"] = WEEKDAYS[dt.weekday()]
         except:
             bc["_day"] = "?"
 
@@ -502,8 +504,8 @@ def select_broadcasts(broadcasts):
     # Quick selection
     venues = sorted(set(bc["_venue"] for bc in broadcasts))
     days_in_data = sorted(set(bc["_day"] for bc in broadcasts),
-                          key=lambda d: ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].index(d)
-                          if d in ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"] else 99)
+                          key=lambda d: WEEKDAYS.index(d)
+                          if d in WEEKDAYS else 99)
 
     # Count non-Sunday broadcasts
     non_sunday = [bc for bc in broadcasts if bc["_day"] != "Sun"]
@@ -535,8 +537,6 @@ def select_broadcasts(broadcasts):
     elif "Non-Sundays only" in choice:
         return non_sunday
     elif choice == "Pick individually":
-        # Get terminal height for scrollable checkbox
-        term_height = console.size.height - 5  # leave room for prompt
         choices = [
             questionary.Choice(
                 f"{bc['_date']} {bc['_day']}  {bc['_venue']:8s}  {bc['_name']}",
@@ -592,7 +592,7 @@ def _get_key():
 
 def action_download(selected, auth, config, skip_prompts=False, speed_override=None):
     """Download selected broadcasts as MP4 with dynamic speed control."""
-    output_dir = config.get("output_dir", "./downloads").strip().strip('"').strip("'")
+    output_dir = str(get_output_dir(config))
 
     # Optional prefix/suffix for this download batch
     dl_prefix = ""
@@ -872,7 +872,7 @@ def action_download(selected, auth, config, skip_prompts=False, speed_override=N
 
 def action_verify(selected, auth, config):
     """Verify selected broadcasts against files on disk."""
-    output_dir = Path(config.get("output_dir", "./downloads").strip().strip('"').strip("'"))
+    output_dir = get_output_dir(config)
     console.print(f"\n[bold]Verifying against files in {output_dir.resolve()}[/bold]\n")
 
     session = auth.session()
@@ -880,6 +880,7 @@ def action_verify(selected, auth, config):
     mismatch = 0
     corrupt = 0
     missing = 0
+    results = []  # track status for re-download
 
     table = Table(box=box.SIMPLE, expand=True)
     table.add_column("Status", width=12)
@@ -924,25 +925,30 @@ def action_verify(selected, auth, config):
                     table.add_row("[green]OK[/green]", found.name,
                                   local_display, cdn_display, "[green]Yes[/green]")
                     ok += 1
+                    results.append({"_status": "ok", "_bc": bc, "_filepath": str(found)})
                 elif cdn_size and local_size != cdn_size:
                     pct = int(local_size * 100 / cdn_size) if cdn_size else 0
                     table.add_row(f"[yellow]PARTIAL {pct}%[/yellow]", found.name,
                                   f"[yellow]{local_display}[/yellow]", cdn_display,
                                   "[green]Yes[/green]" if mp4_ok else "[red]No[/red]")
                     mismatch += 1
+                    results.append({"_status": "partial", "_bc": bc, "_filepath": str(found)})
                 elif not mp4_ok:
                     table.add_row("[red]CORRUPT[/red]", found.name,
                                   local_display, cdn_display, "[red]No[/red]")
                     corrupt += 1
+                    results.append({"_status": "corrupt", "_bc": bc, "_filepath": str(found)})
                 else:
                     table.add_row("[green]OK[/green]", found.name,
                                   local_display, cdn_display,
                                   "[green]Yes[/green]" if mp4_ok else "[dim]?[/dim]")
                     ok += 1
+                    results.append({"_status": "ok", "_bc": bc, "_filepath": str(found)})
             else:
                 expected = boxcast.make_filename(bc, venue, config)
                 table.add_row("[red]MISSING[/red]", expected, "--", "--", "--")
                 missing += 1
+                results.append({"_status": "missing", "_bc": bc, "_filepath": ""})
 
             progress.advance(task)
 
@@ -953,38 +959,18 @@ def action_verify(selected, auth, config):
 
     bad = mismatch + corrupt + missing
     if bad > 0:
-        fix = questionary.confirm(f"Re-download {bad} bad file(s)?", default=True).ask()
+        fix = questionary.confirm(f"Re-download {bad} problem file(s)?", default=True).ask()
         if fix:
-            # Collect the bad broadcasts and download them directly
+            # Use results from first pass - no need to re-check API
             bad_broadcasts = []
-            for bc in selected:
-                venue = bc["_venue"]
-                found = boxcast.find_existing_file(output_dir, bc, venue, config)
-                if not found:
+            for r in [r for r in results if r.get("_status") != "ok"]:
+                bc = r.get("_bc")
+                filepath = r.get("_filepath")
+                if bc:
+                    # Delete partial/corrupt file so download replaces it
+                    if filepath and Path(filepath).exists():
+                        Path(filepath).unlink()
                     bad_broadcasts.append(bc)
-                elif found:
-                    # Delete the bad file so download replaces it
-                    local_size = found.stat().st_size
-                    mp4_ok = boxcast.mp4_is_valid(found)
-                    # Re-check if it's actually bad
-                    try:
-                        detail = boxcast.get_broadcast_detail(session, bc["id"])
-                        rec_id = detail.get("recording_id")
-                        if rec_id:
-                            rec = boxcast.api_call("GET",
-                                f"{boxcast.API_BASE}/account/recordings/{rec_id}",
-                                session=session).json()
-                            dl_url = rec.get("download_url", "")
-                            if dl_url:
-                                head = requests.head(dl_url, allow_redirects=True)
-                                cdn_size = int(head.headers.get("Content-Length", 0))
-                                if (cdn_size and local_size != cdn_size) or not mp4_ok:
-                                    found.unlink()
-                                    bad_broadcasts.append(bc)
-                    except:
-                        if not mp4_ok:
-                            found.unlink()
-                            bad_broadcasts.append(bc)
 
             if bad_broadcasts:
                 action_download(bad_broadcasts, auth, config,
@@ -1143,7 +1129,6 @@ def settings_menu(config):
         table.add_row("API Key", f"{config.get('api_key', '')[:8]}...")
         table.add_row("Output Dir", config.get("output_dir", "./downloads"))
         table.add_row("Default Venue", config.get("default_venue", config.get("venue_main", "Main")))
-        table.add_row("Name in Filename", str(config.get("include_broadcast_name", True)))
 
         # Show venues
         venues = config.get("venues", [])
@@ -1164,14 +1149,14 @@ def settings_menu(config):
             choices=[
                 "Output directory",
                 "Manage venues",
-                "Include broadcast name in filename",
                 "Re-enter API key",
+                "Run setup wizard again",
                 "Back to main menu",
             ]
         ).ask()
 
         if choice is None or "Back" in choice:
-            return
+            return None
 
         if "Output" in choice:
             val = questionary.text("Output directory:",
@@ -1183,17 +1168,15 @@ def settings_menu(config):
         elif "venues" in choice:
             _edit_venues(config)
 
-        elif "broadcast name" in choice:
-            val = questionary.confirm("Include broadcast name in filename?",
-                                      default=config.get("include_broadcast_name", True)).ask()
-            config["include_broadcast_name"] = val
-            boxcast.save_config(config)
-
         elif "API key" in choice:
             val = questionary.password("New API key (CLIENT_ID:SECRET):").ask()
             if val and ":" in val:
                 config["api_key"] = val
                 boxcast.save_config(config)
+
+        elif "setup wizard" in choice:
+            config = first_run_setup(config)
+            return "reauth"
 
 
 def _edit_venues(config):
@@ -1307,8 +1290,8 @@ def draw_header(config, broadcasts, selected, show_selected_list=False):
 
         venue_str = ", ".join(f"{v}: {c}" for v, c in venue_counts.items())
         day_str = ", ".join(f"{d}: {c}" for d, c in sorted(day_counts.items(),
-            key=lambda x: ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"].index(x[0])
-            if x[0] in ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"] else 99))
+            key=lambda x: WEEKDAYS.index(x[0])
+            if x[0] in WEEKDAYS else 99))
 
         console.print(Panel(
             f"[bold]Selected broadcasts ({len(selected)})[/bold]\n"
@@ -1420,7 +1403,7 @@ def main():
             choices.append(f"Delete {len(selected)} selected")
 
         # App section
-        choices.extend(["Settings", "Run Setup Again", "Quit"])
+        choices.extend(["Settings", "Quit"])
 
         choice = questionary.select(
             "What would you like to do?",
@@ -1507,17 +1490,14 @@ def main():
             action_delete(selected, auth, config)
 
         elif choice == "Settings":
-            settings_menu(config)
-
-        elif choice == "Run Setup Again":
-            config = first_run_setup(config)
-            # Re-authenticate with potentially new key
-            try:
-                auth = boxcast.BoxCastAuth.from_api_key(config.get("api_key", ""))
-                auth.get_token()
-                console.print("[green]Re-connected with new settings.[/green]")
-            except Exception as e:
-                console.print(f"[red]Auth failed: {e}[/red]")
+            result = settings_menu(config)
+            if result == "reauth":
+                try:
+                    auth = boxcast.BoxCastAuth.from_api_key(config.get("api_key", ""))
+                    auth.get_token()
+                    console.print("[green]Re-connected with new settings.[/green]")
+                except Exception as e:
+                    console.print(f"[red]Auth failed: {e}[/red]")
 
 
 if __name__ == "__main__":
