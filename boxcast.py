@@ -561,7 +561,7 @@ def cmd_setup(args=None):
     log(f"\nSetup complete. You're ready to go!")
     log(f"\nNext steps:")
     log(f"  python boxcast.py list --start 2020-01-01 --end 2020-12-31")
-    log(f"  python boxcast.py download --start 2020-01-01 --end 2020-12-31 --output E:\\BoxCast")
+    log(f"  python boxcast.py download --start 2020-01-01 --end 2020-12-31 --output ./downloads")
     log(f"\nTo reconfigure later: python boxcast.py setup")
 
 

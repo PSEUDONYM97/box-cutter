@@ -1,5 +1,9 @@
 # Credentials - NEVER commit the real config
 boxcast_config.json
+boxcast_config.json.old
+
+# AI context (development only)
+CLAUDE.md
 
 # Downloads
 downloads/

@@ -150,7 +150,7 @@ Every run appends to `boxcast.log` in the script directory. Format:
 2026-03-13 19:45:01 | Authenticated.
 2026-03-13 19:45:01 | Fetching broadcasts from 2020-01-01 to 2020-12-31...
 2026-03-13 19:45:02 | Found 69 broadcast(s)
-2026-03-13 19:45:03 | [1/69] Second Church Online 1.5.20
+2026-03-13 19:45:03 | [1/69] Sunday Morning Service 1.5.20
 2026-03-13 19:45:03 |   Date: 2020-01-05  |  Venue: Main  |  File: 2020-01-05-Main.mp4
 2026-03-13 19:45:30 |   Saved (465.2 MB)
 ```

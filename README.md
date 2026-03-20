@@ -65,8 +65,8 @@ The app chains these steps together so you stay in flow instead of bouncing back
 Files are named: `yyyy-mm-dd-Venue BroadcastName.mp4`
 
 Examples:
-- `2020-03-15-Main Second Church Online 3.15.20.mp4`
-- `2020-03-15-NextGen NextGen Online 3.15.20.mp4`
+- `2020-03-15-Main Sunday Morning Service 3.15.20.mp4`
+- `2020-03-15-NextGen Youth Service 3.15.20.mp4`
 
 Broadcast name in filename is configurable (on/off in Settings). Collisions get `-2`, `-3` suffixes.
 
