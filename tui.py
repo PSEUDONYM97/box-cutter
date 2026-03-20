@@ -1371,7 +1371,7 @@ def main():
             choices.append(f"Delete {len(selected)} selected")
 
         # App section
-        choices.extend(["Settings", "Quit"])
+        choices.extend(["Settings", "Run Setup Again", "Quit"])
 
         choice = questionary.select(
             "What would you like to do?",
@@ -1459,6 +1459,16 @@ def main():
 
         elif choice == "Settings":
             settings_menu(config)
+
+        elif choice == "Run Setup Again":
+            config = first_run_setup(config)
+            # Re-authenticate with potentially new key
+            try:
+                auth = boxcast.BoxCastAuth.from_api_key(config.get("api_key", ""))
+                auth.get_token()
+                console.print("[green]Re-connected with new settings.[/green]")
+            except Exception as e:
+                console.print(f"[red]Auth failed: {e}[/red]")
 
 
 if __name__ == "__main__":
