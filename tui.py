@@ -533,10 +533,10 @@ def select_broadcasts(broadcasts):
 
     if choice == "All":
         return broadcasts
-    elif "Sundays only" in choice:
-        return [bc for bc in broadcasts if bc["_day"] == "Sun"]
     elif "Non-Sundays only" in choice:
         return non_sunday
+    elif "Sundays only" in choice:
+        return [bc for bc in broadcasts if bc["_day"] == "Sun"]
     elif choice == "Pick individually":
         choices = [
             questionary.Choice(
