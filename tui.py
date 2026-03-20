@@ -198,8 +198,8 @@ def first_run_setup(config):
 
     # API Key
     console.print("[bold]Step 1: API Key[/bold]")
-    console.print("[dim]Your BoxCast API key has two parts separated by a colon (:)")
-    console.print("  Short part = Client ID  |  Long part = Client Secret[/dim]\n")
+    console.print("[dim]Your BoxCast API key has two parts separated by a colon (:)\n"
+                  "  Short part = Client ID  |  Long part = Client Secret[/dim]\n")
 
     while True:
         api_key = questionary.password("Paste your API key (CLIENT_ID:CLIENT_SECRET):").ask()
@@ -220,9 +220,9 @@ def first_run_setup(config):
 
     # Venue names
     console.print("\n[bold]Step 3: Venue Names[/bold]")
-    console.print("[dim]Broadcasts are sorted into venues for file naming.")
-    console.print('  Default: "Main" and "NextGen"')
-    console.print("  Files get named like: 2020-03-15-Main BroadcastName.mp4[/dim]\n")
+    console.print('[dim]Broadcasts are sorted into venues for file naming.\n'
+                  '  Default: "Main" and "NextGen"\n'
+                  '  Files get named like: 2020-03-15-Main BroadcastName.mp4[/dim]\n')
 
     customize = questionary.confirm(
         "Customize venue names?", default=False
