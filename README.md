@@ -152,11 +152,6 @@ Your API key has two parts separated by a colon:
 | `boxcast_config.example.json` | Config template | Yes |
 | `boxcast.log` | Activity log | No (gitignored) |
 | `requirements.txt` | Python dependencies | Yes |
-| `DETAILS.md` | Technical reference | Yes |
-
-## Technical Details
-
-See [DETAILS.md](DETAILS.md) for full API documentation, architecture notes, and edge case handling.
 
 ## License
 
