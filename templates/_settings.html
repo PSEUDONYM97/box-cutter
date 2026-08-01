@@ -1,0 +1,56 @@
+<div class="drawer-head">
+  <button class="drawer-close" id="drawer-close" aria-label="Close">×</button>
+  <p class="eyebrow">Settings</p>
+  <h3>Output directory</h3>
+</div>
+
+{% if saved %}<p class="savedline">Saved. Exports will be written here.</p>{% endif %}
+
+<p class="hint" style="margin-top:0">
+  Where analytics and MP4 files are written. The CLI and TUI read the same
+  setting, so changing it here changes it everywhere.
+</p>
+
+<button type="button" class="primary wide" id="pick-native">
+  Choose folder&hellip;
+</button>
+<p class="hint tiny" id="pick-note">
+  Opens your computer's own folder dialog.
+</p>
+
+<form id="outdir-form">
+  <label class="fieldlabel" for="outdir-input">Or type a path</label>
+  <input type="text" name="path" id="outdir-input" value="{{ current }}"
+         spellcheck="false" autocomplete="off">
+  <label class="checkline" style="margin:10px 0">
+    <input type="checkbox" name="create" value="1"> Create it if it doesn't exist
+  </label>
+  <div class="row-actions">
+    <button type="submit" class="primary">Save</button>
+    <button type="button" class="ghost" id="browse-open">Browse here&hellip;</button>
+  </div>
+</form>
+
+<div class="dirstate {{ 'ok' if info.is_dir and info.writable else 'bad' }}">
+  {% if not info.exists %}
+    Does not exist yet.
+    {{ 'Parent is writable, so it can be created.' if info.parent_writable
+       else 'Parent is not writable.' }}
+  {% elif not info.is_dir %}
+    Exists but is not a directory.
+  {% elif not info.writable %}
+    Directory exists but is not writable.
+  {% else %}
+    Writable{% if info.file_count is not none %} &middot;
+    {{ info.file_count }} item{{ '' if info.file_count == 1 else 's' }} inside{% endif %}.
+  {% endif %}
+</div>
+
+<div id="browser" hidden></div>
+
+<p class="hint">
+  Jump to:
+  {% for r in roots %}
+    <a href="#" class="rootlink" data-path="{{ r }}">{{ r }}</a>{% if not loop.last %} &middot; {% endif %}
+  {% endfor %}
+</p>

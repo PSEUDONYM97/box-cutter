@@ -1,0 +1,39 @@
+<div class="job" id="job-{{ job.id }}" data-job-id="{{ job.id }}"
+     data-state="{{ job.state }}">
+  <div class="job-head">
+    <span class="job-title">{{ job.description }}</span>
+    <span class="badge badge-{{ job.state }}">{{ job.state }}</span>
+  </div>
+
+  <div class="bar"><div class="bar-fill" style="width: {{ job.percent }}%"></div></div>
+
+  <p class="job-line">
+    {% if job.state == 'running' %}
+      {{ job.completed }} / {{ job.total }} &middot; {{ job.label or job.scope }}
+    {% elif job.state == 'failed' %}
+      {{ job.message }}
+    {% else %}
+      {% set c = job.counts %}
+      {% if c %}{{ c.broadcasts_exported }} broadcasts, {{ c.channels_exported }} channels{% endif %}
+      &middot; {{ job.elapsed }}s
+    {% endif %}
+  </p>
+
+  {% if job.files %}
+  <p class="files">
+    {% for f in job.files %}<a href="{{ f.href }}" download>{{ f.name.rsplit('.', 1)[-1]|upper }}</a>{% endfor %}
+  </p>
+  {% endif %}
+
+  {% if job.error_count %}
+  <details class="errors">
+    <summary>{{ job.error_count }} error{{ '' if job.error_count == 1 else 's' }}</summary>
+    <ul>
+      {% for e in job.errors %}
+      <li><span class="scope">{{ e.scope }}</span> {{ e.name or e.id or '' }}
+        <span class="muted">{{ e.error }}</span></li>
+      {% endfor %}
+    </ul>
+  </details>
+  {% endif %}
+</div>

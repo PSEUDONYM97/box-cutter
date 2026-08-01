@@ -1,0 +1,29 @@
+<div class="browse">
+  <nav class="crumbs">
+    {% for c in crumbs %}<button type="button" class="dir crumb"
+      data-path="{{ c.path }}">{{ c.name }}</button>{% if not loop.last %}<span
+      class="crumb-sep">›</span>{% endif %}{% endfor %}
+  </nav>
+
+  <div class="browse-list">
+    {% if parent %}
+    <button type="button" class="dir up" data-path="{{ parent }}">↰ Up one level</button>
+    {% endif %}
+    {% for e in entries %}
+    <button type="button" class="dir" data-path="{{ e.path }}">
+      <span class="folder">▸</span>{{ e.name }}
+    </button>
+    {% else %}
+    <p class="placeholder" style="padding:10px">No subfolders here.</p>
+    {% endfor %}
+  </div>
+
+  <div class="browse-foot">
+    <span class="browse-state {{ 'ok' if info.writable else 'bad' }}">
+      {{ 'Writable' if info.writable else 'Not writable' }}
+      {%- if info.file_count is not none %} &middot; {{ info.file_count }} items{% endif %}
+    </span>
+    <button type="button" class="primary small use-dir" data-path="{{ path }}"
+            {{ 'disabled' if not info.writable }}>Use this folder</button>
+  </div>
+</div>

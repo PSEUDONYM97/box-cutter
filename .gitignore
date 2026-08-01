@@ -17,3 +17,10 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+# macOS metadata created on network/shared volumes
+._*
+
+# Local agent/editor scratch
+.remember/
+.claude/

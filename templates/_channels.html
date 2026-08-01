@@ -1,0 +1,46 @@
+<div class="grid-head">
+  <label class="checkline">
+    <input type="checkbox" id="select-all"> Select all
+  </label>
+  <span class="count">{{ rows|length }} channel{{ '' if rows|length == 1 else 's' }}
+    &middot; viewers {{ start }} to {{ end }}</span>
+</div>
+
+{% if rows %}
+<div class="chan-list">
+  {% for r in rows %}
+  <div class="chan selectable{% if r.is_account %} is-account{% endif %}{% if r.stats and not r.stats.unique %} is-quiet{% endif %}"
+       data-id="{{ r.id }}" data-kind="channel"
+       data-name="{{ r.name|lower }}" tabindex="0">
+    <span class="chan-ico">{{ '★' if r.is_account else '≣' }}</span>
+    <span class="tick" aria-hidden="true">✓</span>
+
+    <div class="chan-text">
+      <p class="title">{{ r.name }}</p>
+      <p class="sub">{{ r.description or '—' }}</p>
+    </div>
+
+    {% if r.error %}
+      <span class="chan-note bad">{{ r.error[:60] }}</span>
+    {% elif r.stats and r.stats.unique %}
+      <div class="chan-stats">
+        <span><b>{{ '{:,}'.format(r.stats.unique) }}</b> unique</span>
+        <span><b>{{ '{:,}'.format(r.stats.live) }}</b> live</span>
+        <span><b>{{ '{:,}'.format(r.stats.recorded) }}</b> recorded</span>
+        <span><b>{{ '{:,}'.format(r.stats.broadcasts) }}</b> broadcasts</span>
+        <span><b>{{ '{:,}'.format(r.stats.hours) }}</b> hrs watched</span>
+      </div>
+    {% elif r.stats %}
+      <span class="chan-note">No viewer activity in this range</span>
+    {% endif %}
+  </div>
+  {% endfor %}
+</div>
+<p class="hint">
+  Unique viewers are de-duplicated across broadcasts, so they cannot be derived
+  by summing broadcast view counts. The account rollup (★) covers every
+  broadcast at once. Select channels to export just those.
+</p>
+{% else %}
+<div class="empty"><p class="big">No channels</p><p>This account has no channels.</p></div>
+{% endif %}

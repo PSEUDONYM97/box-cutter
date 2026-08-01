@@ -1,0 +1,12 @@
+<div class="acct acct-{{ status.state }}">
+  <span class="dot"></span>
+  <div class="acct-text">
+    {% if status.state == 'connected' %}
+      <strong title="{{ status.account.name }}">{{ status.account.name or 'Connected' }}</strong>
+      <span class="meta">{{ status.account.status }}</span>
+    {% else %}
+      <strong>{{ 'Not configured' if status.state == 'unconfigured' else 'Disconnected' }}</strong>
+      <span class="meta" title="{{ status.message }}">{{ status.message }}</span>
+    {% endif %}
+  </div>
+</div>

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Box Cutter</title>
+  <link rel="stylesheet" href="{{ asset('app.css') }}">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <span class="mark">BC</span>
+        <span class="brand-text">Box Cutter</span>
+      </div>
+
+      <div id="account" class="account">
+        {% include "_account.html" %}
+      </div>
+
+      <nav class="nav">
+        <button class="nav-item is-active" data-view="broadcasts">
+          <span class="ico">▦</span> Broadcasts
+        </button>
+        <button class="nav-item" data-view="channels">
+          <span class="ico">≣</span> Channels
+        </button>
+      </nav>
+
+      <div class="sidebar-foot">
+        <button id="open-settings" class="outdir" title="{{ status.output_dir }}">
+          <span class="outdir-label">Output directory</span>
+          <span class="path" id="outdir-path">{{ status.output_dir }}</span>
+        </button>
+      </div>
+    </aside>
+
+    <div class="main">
+      {% block content %}{% endblock %}
+    </div>
+  </div>
+
+  <div id="tray" class="tray" hidden>
+    <div class="tray-head">
+      <strong>Activity</strong>
+      <button id="tray-toggle" class="linkish">hide</button>
+    </div>
+    <div id="tray-body" class="tray-body"></div>
+  </div>
+
+  <div id="drawer" class="drawer" hidden>
+    <div id="drawer-body"></div>
+  </div>
+  <div id="scrim" class="scrim" hidden></div>
+
+  <script src="{{ asset('app.js') }}"></script>
+</body>
+</html>

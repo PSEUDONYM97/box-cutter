@@ -6,7 +6,7 @@ Run: python tui.py
 """
 
 APP_NAME = "Box Cutter"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 import sys
 import time
@@ -194,6 +194,59 @@ def prompt_date_range():
 
     start, end = presets[choice]
     return str(start), str(end)
+
+
+def prompt_analytics_export_options(config):
+    """Get the required range and save location for a complete analytics export."""
+    today = str(date.today())
+    console.print("\n[bold]Export analytics[/bold]")
+    console.print("[dim]Box Cutter will save full JSON for every broadcast and "
+                  "channel, including viewer time-series data. It also saves "
+                  "BoxCast's detailed viewer report in seven-day CSV chunks, "
+                  "plus combined CSV summaries.[/dim]\n")
+
+    while True:
+        start = questionary.text(
+            "Analytics start date (YYYY-MM-DD):",
+            default=boxcast.ANALYTICS_START_DATE,
+        ).ask()
+        if start is None:
+            return None
+        try:
+            start_date = datetime.strptime(start.strip(), "%Y-%m-%d").date()
+            break
+        except ValueError:
+            console.print("[red]Invalid format. Use YYYY-MM-DD.[/red]")
+
+    while True:
+        end = questionary.text(
+            "Analytics end date (YYYY-MM-DD):",
+            default=today,
+        ).ask()
+        if end is None:
+            return None
+        try:
+            end_date = datetime.strptime(end.strip(), "%Y-%m-%d").date()
+            if end_date < start_date:
+                console.print("[red]End date must be on or after the start date.[/red]")
+                continue
+            break
+        except ValueError:
+            console.print("[red]Invalid format. Use YYYY-MM-DD.[/red]")
+
+    save_dir = questionary.text(
+        "Save analytics in:",
+        default=str(get_output_dir(config)),
+    ).ask()
+    if save_dir is None:
+        return None
+
+    cleaned_dir = save_dir.strip().strip('"').strip("'")
+    if not cleaned_dir:
+        console.print("[yellow]Export cancelled: choose a save directory.[/yellow]")
+        return None
+
+    return start_date.isoformat(), end_date.isoformat(), Path(cleaned_dir)
 
 
 def first_run_setup(config):
@@ -644,6 +697,78 @@ def _get_key():
 # ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------
+
+def action_export_analytics(auth, config):
+    """Prompt for and export complete broadcast plus channel analytics."""
+    options = prompt_analytics_export_options(config)
+    if not options:
+        return
+
+    start, end, output_dir = options
+    console.print(f"\n[bold]Exporting analytics from {start} to {end}[/bold]")
+    console.print(f"[dim]Saving to {output_dir.resolve()}[/dim]\n")
+
+    with Progress(
+        SpinnerColumn(),
+        TextColumn("{task.description}"),
+        BarColumn(bar_width=30),
+        TextColumn("{task.completed}/{task.total}"),
+        console=console,
+    ) as progress:
+        task = progress.add_task("Preparing analytics export", total=1)
+
+        def update_progress(scope, completed, total, label):
+            progress.update(
+                task,
+                total=max(total, 1),
+                completed=completed,
+                description=(f"[bold]{scope.title()} analytics[/bold] "
+                             f"{label}"),
+            )
+
+        try:
+            result = boxcast.export_analytics(
+                auth, config, start, end, output_dir,
+                progress_callback=update_progress,
+            )
+            progress.update(
+                task,
+                description=("[bold green]Analytics export complete"
+                             if result["complete"] else
+                             "[bold red]Analytics export incomplete"),
+            )
+        except ValueError as e:
+            console.print(f"[red]{e}[/red]")
+            return
+        except Exception as e:
+            console.print(f"[red]Analytics export failed: {e}[/red]")
+            return
+
+    failed = len(result["errors"])
+    console.print(Panel(
+        f"[green]Broadcast analytics: {result['broadcasts_exported']} of "
+        f"{result['broadcasts_found']}[/green]\n"
+        f"[green]Channel analytics: {result['channels_exported']} of "
+        f"{result['channels_found']}[/green]\n"
+        f"[green]Detailed viewer CSV: "
+        f"{result['viewer_csv_chunks_exported']} of "
+        f"{result['viewer_csv_chunks_expected']} weekly files "
+        f"({result['viewer_csv_rows_exported']} rows)[/green]\n"
+        f"[dim]Full JSON: {result['archive_path'].resolve()}[/dim]\n"
+        f"[dim]CSV summary: {result['summary_path'].resolve()}[/dim]"
+        + (f"\n[dim]Detailed viewers: "
+           f"{result['viewer_csv_path'].resolve()}[/dim]"
+           if result["viewer_csv_path"] else "")
+        + (f"\n[yellow]Failed requests: {failed} (listed in the JSON archive)[/yellow]"
+           if failed else ""),
+        title=("Analytics Export Complete" if result["complete"] else
+               "INCOMPLETE — DO NOT DELETE BOXCAST DATA"),
+        border_style="green" if result["complete"] else "red",
+    ))
+    questionary.press_any_key_to_continue(
+        "Press any key to return to the main menu..."
+    ).ask()
+
 
 def action_download(selected, auth, config, skip_prompts=False, speed_override=None,
                     force_prefix="", force_suffix=""):
@@ -1460,6 +1585,7 @@ def main():
 
         # Batch section
         choices.append("Fetch broadcasts")
+        choices.append("Export analytics")
         if has_list:
             choices.append(f"Select from {len(broadcasts)} broadcasts")
 
@@ -1519,6 +1645,9 @@ def main():
                             break
                         else:
                             break  # back to main menu
+
+        elif choice == "Export analytics":
+            action_export_analytics(auth, config)
 
         elif "Select from" in choice:
             selected = select_broadcasts(broadcasts)

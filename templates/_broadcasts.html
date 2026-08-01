@@ -1,0 +1,46 @@
+<div class="grid-head">
+  <label class="checkline">
+    <input type="checkbox" id="select-all"> Select all
+  </label>
+  <span class="count">{{ rows|length }} broadcast{{ '' if rows|length == 1 else 's' }}
+    &middot; {{ start }} to {{ end }}</span>
+</div>
+
+{% if rows %}
+<div class="grid" id="grid">
+  {% for r in rows %}
+  <article class="card selectable{% if r.is_special %} is-special{% endif %}"
+           data-id="{{ r.id }}" data-kind="broadcast"
+           data-name="{{ r.name|lower }}"
+           data-venue="{{ r.venue }}"
+           data-day="{{ r.day }}"
+           data-special="{{ '1' if r.is_special else '0' }}"
+           tabindex="0">
+    <div class="thumb">
+      {% if r.poster %}
+        <img src="{{ r.poster }}" alt="" loading="lazy"
+             onerror="this.closest('.thumb').classList.add('no-img')">
+      {% endif %}
+      <span class="fallback">{{ r.venue }}</span>
+      {% if r.duration %}<span class="dur">{{ r.duration }}</span>{% endif %}
+      <span class="tick" aria-hidden="true">✓</span>
+      <button type="button" class="info-btn" title="Show details"
+              aria-label="Show details for {{ r.name }}">i</button>
+    </div>
+    <div class="card-body">
+      <p class="title" title="{{ r.name }}">{{ r.name }}</p>
+      <p class="sub">
+        <span class="{{ 'day-flag' if r.day != 'Sun' else '' }}">{{ r.day }}</span>
+        {{ r.date }} &middot; {{ r.venue }}
+      </p>
+      <p class="stats">
+        {% if r.total_views is not none %}{{ r.total_views }} views{% endif %}
+        {% if r.minutes_viewed %}&middot; {{ r.minutes_viewed }} min{% endif %}
+      </p>
+    </div>
+  </article>
+  {% endfor %}
+</div>
+{% else %}
+<div class="empty"><p class="big">No broadcasts</p><p>Nothing in this date range.</p></div>
+{% endif %}
