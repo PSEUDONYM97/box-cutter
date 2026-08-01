@@ -131,7 +131,7 @@ python -m py_compile boxcast.py tui.py webapp.py tests/test_analytics.py tests/t
 node --check static/app.js
 ```
 
-The current suite has 52 passing tests covering date validation, pagination,
+The current suite has 56 passing tests covering date validation, pagination,
 timezone/DST boundaries, broadcast/channel request differences, selected
 channel isolation, nested JSON, weekly and combined viewer CSVs, partial
 failures, reruns, filename collisions, timeouts, rate limits,

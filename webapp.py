@@ -5,7 +5,9 @@ runs long operations as background jobs so the browser never blocks.
 
 Run with:
 
-    python webapp.py
+    .venv/bin/python webapp.py
+
+On Windows, use ``.venv\\Scripts\\python webapp.py``.
 
 It binds 127.0.0.1 only. There is no authentication, so it must never be
 exposed on a routable interface -- the stored BoxCast credential would be
@@ -149,7 +151,7 @@ def get_auth(force=False):
         api_key = config.get("api_key")
         if not api_key or ":" not in api_key:
             raise RuntimeError(
-                "No API key configured. Run 'python boxcast.py setup' first.")
+                "No API key configured. Run the TUI once to complete setup.")
         auth = boxcast.BoxCastAuth.from_api_key(api_key)
         auth.get_token()
         _auth = auth
@@ -162,7 +164,7 @@ def connection_status():
     api_key = config.get("api_key") or ""
     if not api_key or ":" not in api_key:
         return {"state": "unconfigured",
-                "message": "No API key configured. Run 'python boxcast.py setup'.",
+                "message": "No API key configured. Run the TUI once to complete setup.",
                 "account": None, "output_dir": str(output_dir(config))}
     try:
         auth = get_auth()

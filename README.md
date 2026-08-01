@@ -27,9 +27,10 @@ Box Cutter connects to your BoxCast account and lets you bulk download archived 
 ### Windows
 
 ```
-curl -L https://github.com/PSEUDONYM97/boxcast/archive/refs/heads/master.zip -o boxcast.zip
-tar -xf boxcast.zip
-cd boxcast-master
+cd %USERPROFILE%\Downloads
+curl -L https://github.com/PSEUDONYM97/box-cutter/archive/refs/heads/master.zip -o box-cutter.zip
+tar -xf box-cutter.zip
+cd box-cutter-master
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python tui.py
@@ -38,15 +39,25 @@ python -m venv .venv
 ### Mac
 
 ```
-curl -L https://github.com/PSEUDONYM97/boxcast/archive/refs/heads/master.zip -o boxcast.zip
-unzip boxcast.zip
-cd boxcast-master
+cd ~/Downloads
+curl -L https://github.com/PSEUDONYM97/box-cutter/archive/refs/heads/master.zip -o box-cutter.zip
+unzip box-cutter.zip
+mkdir -p ~/Applications
+mv box-cutter-master ~/Applications/Box\ Cutter
+cd ~/Applications/Box\ Cutter
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 .venv/bin/python tui.py
 ```
 
-First run walks you through setup: API key, output directory, venue names, filename preferences.
+GitHub's ZIP already contains the `box-cutter-master` folder. Do not create or
+enter a folder with that name before unzipping, or the app will end up nested
+one level too deep. First run securely prompts for the API key, validates it,
+then asks for an absolute output directory and venue names.
+
+The Mac move command assumes `~/Applications/Box Cutter` does not already
+exist. For a reinstall, rename or remove the old app folder first rather than
+extracting another copy inside it.
 
 ### Requirements
 
@@ -130,23 +141,28 @@ keep the terminal open while using it and do not expose that port to a network.
 The output directory can be changed from the sidebar. Before a production
 export, confirm it is the actual MP4 archive root rather than an example,
 download, or Desktop path left over from another run.
+On a clean install, run the TUI once before the portal so the first-run wizard
+can validate and save the credential.
 
 ### TUI (recommended)
 
 ```bash
-python tui.py
+.venv/bin/python tui.py
 ```
 
 Interactive guided menus with arrow-key navigation, progress bars, and color-coded output. First-run setup wizard. Dynamic speed control during downloads.
 
 ### CLI (for scripting)
 
+These examples use the Mac/Linux virtual environment. On Windows, replace
+`.venv/bin/python` with `.venv\Scripts\python`.
+
 ```bash
-python boxcast.py list --start 2020-01-01 --end 2020-12-31
-python boxcast.py download --start 2020-01-01 --end 2020-12-31 --output ./archive
-python boxcast.py verify --start 2020-01-01 --end 2020-12-31 --output ./archive --fix
-python boxcast.py analytics --start 2020-01-01 --end 2020-12-31 --output ./archive
-python boxcast.py delete --start 2020-01-01 --end 2020-12-31 --dry-run
+.venv/bin/python boxcast.py list --start 2020-01-01 --end 2020-12-31
+.venv/bin/python boxcast.py download --start 2020-01-01 --end 2020-12-31 --output ./archive
+.venv/bin/python boxcast.py verify --start 2020-01-01 --end 2020-12-31 --output ./archive --fix
+.venv/bin/python boxcast.py analytics --start 2020-01-01 --end 2020-12-31 --output ./archive
+.venv/bin/python boxcast.py delete --start 2020-01-01 --end 2020-12-31 --dry-run
 ```
 
 Full flag-based interface for automation and scripting. Run any command with `--help` for options.
@@ -188,7 +204,7 @@ Config is stored in `boxcast_config.json` (created automatically on first run). 
 ```json
 {
   "api_key": "CLIENT_ID:CLIENT_SECRET",
-  "output_dir": "./downloads",
+  "output_dir": "/Users/you/Movies/Box Cutter Archive",
   "venues": [
     {"name": "NextGen", "patterns": ["nextgen", "next gen", "next-gen"]}
   ],

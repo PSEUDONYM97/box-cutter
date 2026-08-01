@@ -2,11 +2,11 @@
 """
 Box Cutter - Unbox your BoxCast broadcasts
 Interactive TUI wrapping the boxcast.py backend.
-Run: python tui.py
+Run: .venv/bin/python tui.py (macOS/Linux) or .venv\\Scripts\\python tui.py (Windows)
 """
 
 APP_NAME = "Box Cutter"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.1.1"
 
 import sys
 import time
@@ -249,6 +249,29 @@ def prompt_analytics_export_options(config):
     return start_date.isoformat(), end_date.isoformat(), Path(cleaned_dir)
 
 
+def prompt_valid_api_key():
+    """Prompt until BoxCast accepts a masked API key; never persist a bad key."""
+    from rich.status import Status
+    while True:
+        api_key = questionary.password("Paste your API key (CLIENT_ID:CLIENT_SECRET):").ask()
+        if api_key is None:
+            sys.exit(0)
+        if ":" not in api_key:
+            console.print("[red]Must contain a colon (:) separating ID and SECRET.[/red]")
+            continue
+        try:
+            with Status("[bold]Testing credentials...", console=console):
+                auth = boxcast.BoxCastAuth.from_api_key(api_key)
+                auth.get_token()
+        except Exception as e:
+            console.print(f"[red]Authentication failed: {e}[/red]")
+            console.print(
+                "[dim]Nothing was saved. Try again or press Ctrl+C to quit.[/dim]")
+            continue
+        console.print("[green]Credentials verified.[/green]")
+        return api_key
+
+
 def first_run_setup(config):
     """Walk through first-time configuration. Returns updated config."""
     console.print(f"\n[bold yellow]Welcome to {APP_NAME}![/bold yellow]")
@@ -259,20 +282,13 @@ def first_run_setup(config):
     console.print("[dim]Your BoxCast API key has two parts separated by a colon (:)\n"
                   "  Short part = Client ID  |  Long part = Client Secret[/dim]\n")
 
-    while True:
-        api_key = questionary.password("Paste your API key (CLIENT_ID:CLIENT_SECRET):").ask()
-        if api_key is None:
-            sys.exit(0)
-        if ":" in api_key:
-            break
-        console.print("[red]Must contain a colon (:) separating ID and SECRET.[/red]")
-
-    config["api_key"] = api_key
+    config["api_key"] = prompt_valid_api_key()
 
     # Output directory
     console.print("\n[bold]Step 2: Output Directory[/bold]")
     console.print("[dim]Where should downloaded MP4 files be saved?[/dim]\n")
-    output = questionary.text("Output directory:", default="./downloads").ask()
+    output = questionary.text(
+        "Output directory:", default=str(get_output_dir(config))).ask()
     if output:
         config["output_dir"] = output.strip().strip('"').strip("'")
 
@@ -376,18 +392,25 @@ def ensure_connected():
         config = first_run_setup(config)
         api_key = config.get("api_key", "")
 
-    with Status(f"[bold]Connecting to BoxCast...", console=console) as status:
+    while True:
         try:
-            auth = boxcast.BoxCastAuth.from_api_key(api_key)
-            status.update("[bold]Authenticating...")
-            auth.get_token()
-            remaining = int(auth.token_expiry - time.time())
-            status.update("[bold]Connected!")
-            time.sleep(0.3)
+            with Status(f"[bold]Connecting to BoxCast...", console=console) as status:
+                auth = boxcast.BoxCastAuth.from_api_key(api_key)
+                status.update("[bold]Authenticating...")
+                auth.get_token()
+                remaining = int(auth.token_expiry - time.time())
+                status.update("[bold]Connected!")
+                time.sleep(0.3)
+            break
         except Exception as e:
             console.print(f"\n[red]Authentication failed: {e}[/red]")
-            console.print("[dim]Run Settings to fix your API key.[/dim]")
-            sys.exit(1)
+            retry = questionary.confirm(
+                "Re-enter your BoxCast API key now?", default=True).ask()
+            if not retry:
+                sys.exit(1)
+            api_key = prompt_valid_api_key()
+            config["api_key"] = api_key
+            boxcast.save_config(config)
 
     console.print(f"[green]Connected[/green] "
                   f"[dim](token valid {remaining // 60}m)[/dim]\n")
@@ -1308,8 +1331,9 @@ def settings_menu(config):
         table = Table(box=box.SIMPLE, show_header=False, expand=True)
         table.add_column("Setting", width=20)
         table.add_column("Value")
-        table.add_row("API Key", f"{config.get('api_key', '')[:8]}...")
-        table.add_row("Output Dir", config.get("output_dir", "./downloads"))
+        table.add_row(
+            "API Key", "Configured" if config.get("api_key") else "Not configured")
+        table.add_row("Output Dir", str(get_output_dir(config)))
         table.add_row("Default Venue", config.get("default_venue", config.get("venue_main", "Main")))
 
         # Show venues
@@ -1351,10 +1375,9 @@ def settings_menu(config):
             _edit_venues(config)
 
         elif "API key" in choice:
-            val = questionary.password("New API key (CLIENT_ID:SECRET):").ask()
-            if val and ":" in val:
-                config["api_key"] = val
-                boxcast.save_config(config)
+            config["api_key"] = prompt_valid_api_key()
+            boxcast.save_config(config)
+            return "reauth"
 
         elif "setup wizard" in choice:
             config = first_run_setup(config)

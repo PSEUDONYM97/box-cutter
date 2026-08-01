@@ -1,5 +1,7 @@
 import csv
 import json
+import os
+import stat
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -8,6 +10,59 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import boxcast
+
+
+class ConfigSecurityTests(unittest.TestCase):
+    def test_malformed_api_key_is_recoverable_not_a_process_exit(self):
+        with self.assertRaisesRegex(ValueError, "CLIENT_ID:CLIENT_SECRET"):
+            boxcast.BoxCastAuth.from_api_key("missing-colon")
+
+    def test_default_output_directory_is_absolute_and_outside_the_app(self):
+        output_dir = boxcast.default_output_dir()
+        self.assertTrue(output_dir.is_absolute())
+        self.assertNotEqual(output_dir, boxcast.SCRIPT_DIR)
+        self.assertNotIn(boxcast.SCRIPT_DIR, output_dir.parents)
+
+    @unittest.skipIf(os.name == "nt", "POSIX mode bits are not portable on Windows")
+    def test_save_config_is_atomic_and_owner_only(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "boxcast_config.json"
+            config_path.write_text("{}", encoding="utf-8")
+            config_path.chmod(0o644)
+
+            with patch.object(boxcast, "CONFIG_PATH", config_path), \
+                 patch.object(boxcast, "log"):
+                boxcast.save_config({"api_key": "client:secret"})
+
+            self.assertEqual(
+                stat.S_IMODE(config_path.stat().st_mode), 0o600)
+            self.assertEqual(
+                json.loads(config_path.read_text(encoding="utf-8")),
+                {"api_key": "client:secret"},
+            )
+            self.assertEqual(
+                list(config_path.parent.glob(".boxcast_config.json.*.tmp")),
+                [],
+            )
+
+    def test_cli_setup_masks_the_combined_api_key(self):
+        auth = Mock()
+        with tempfile.TemporaryDirectory() as temp_dir, \
+             patch.object(boxcast, "CONFIG_PATH",
+                          Path(temp_dir) / "boxcast_config.json"), \
+             patch("builtins.input", side_effect=["1"]), \
+             patch.object(boxcast.getpass, "getpass",
+                          return_value="client:secret") as password_prompt, \
+             patch.object(boxcast.BoxCastAuth, "from_api_key",
+                          return_value=auth), \
+             patch.object(boxcast, "save_config") as save_config, \
+             patch.object(boxcast, "log"):
+            boxcast.cmd_setup()
+
+        password_prompt.assert_called_once()
+        auth.get_token.assert_called_once()
+        self.assertEqual(save_config.call_args.args[0]["api_key"],
+                         "client:secret")
 
 
 class FakeAuth:
