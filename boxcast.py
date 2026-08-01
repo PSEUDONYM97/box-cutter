@@ -31,10 +31,11 @@ See README.md for setup and configuration guide.
 """
 
 __author__ = "Jared Williams (VibeLight Media)"
-__version__ = "1.1.0"
+__version__ = "1.1.1"
 
 import argparse
 import csv
+import getpass
 import io
 import json
 import logging
@@ -42,6 +43,7 @@ import os
 import re
 import signal
 import sys
+import tempfile
 import threading
 import time
 import requests
@@ -133,10 +135,17 @@ def log(msg):
 # Config
 # ---------------------------------------------------------------------------
 
+def default_output_dir():
+    """Return a user-data location outside the replaceable app directory."""
+    media_folder = "Movies" if sys.platform == "darwin" else "Videos"
+    return Path.home() / media_folder / "Box Cutter Archive"
+
+
 DEFAULT_CONFIG = {
     # Legacy fields (still supported for backwards compat)
     "nextgen_channels": [],
     "nextgen_patterns": ["nextgen", "next gen", "next-gen"],
+    "output_dir": str(default_output_dir()),
     # Generic venue system: list of {name, patterns}
     # First match wins. Unmatched = default_venue.
     # "venues": [
@@ -157,8 +166,32 @@ def load_config():
 
 
 def save_config(config):
-    with open(CONFIG_PATH, "w") as f:
-        json.dump(config, f, indent=2)
+    """Atomically save credentials and settings as an owner-only file."""
+    fd, temp_name = tempfile.mkstemp(
+        prefix=f".{CONFIG_PATH.name}.", suffix=".tmp",
+        dir=str(CONFIG_PATH.parent))
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = None
+            json.dump(config, f, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, CONFIG_PATH)
+        try:
+            os.chmod(CONFIG_PATH, 0o600)
+        except OSError:
+            # Windows only honors a subset of POSIX mode bits. The isolated
+            # user profile and ignored config still keep the secret local.
+            pass
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
     log(f"  Config saved: {CONFIG_PATH.resolve()}")
 
 
@@ -178,8 +211,8 @@ class BoxCastAuth:
     @classmethod
     def from_api_key(cls, api_key):
         if ":" not in api_key:
-            print("ERROR: API key should be in CLIENT_ID:CLIENT_SECRET format.")
-            sys.exit(1)
+            raise ValueError(
+                "API key should be in CLIENT_ID:CLIENT_SECRET format.")
         client_id, client_secret = api_key.split(":", 1)
         return cls(client_id.strip(), client_secret.strip())
 
@@ -706,13 +739,13 @@ def cmd_setup(args=None):
 
     if choice == "2":
         client_id = input("\n  Client ID: ").strip()
-        client_secret = input("  Client Secret: ").strip()
+        client_secret = getpass.getpass("  Client Secret: ").strip()
         if not client_id or not client_secret:
             print("ERROR: Both Client ID and Client Secret are required.")
             sys.exit(1)
         api_key = f"{client_id}:{client_secret}"
     else:
-        api_key = input("\n  Full API key (ID:SECRET): ").strip()
+        api_key = getpass.getpass("\n  Full API key (ID:SECRET): ").strip()
         if ":" not in api_key:
             print("ERROR: Key must contain a colon (:) separating ID and SECRET.")
             sys.exit(1)
@@ -734,9 +767,10 @@ def cmd_setup(args=None):
 
     log(f"\nSetup complete. You're ready to go!")
     log(f"\nNext steps:")
-    log(f"  python boxcast.py list --start 2020-01-01 --end 2020-12-31")
-    log(f"  python boxcast.py download --start 2020-01-01 --end 2020-12-31 --output ./downloads")
-    log(f"\nTo reconfigure later: python boxcast.py setup")
+    python_cmd = f'"{sys.executable}"'
+    log(f"  {python_cmd} boxcast.py list --start 2020-01-01 --end 2020-12-31")
+    log(f"  {python_cmd} boxcast.py download --start 2020-01-01 --end 2020-12-31 --output ./downloads")
+    log(f"\nTo reconfigure later: {python_cmd} boxcast.py setup")
 
 
 def cmd_list(args, auth, config):
@@ -2158,16 +2192,16 @@ def main():
     api_key = resolve_api_key(args)
     if not api_key:
         print("No API key found. Run setup first:\n")
-        print("  python boxcast.py setup\n")
+        print(f'  "{sys.executable}" boxcast.py setup\n')
         sys.exit(1)
 
     log("Authenticating with BoxCast...")
-    auth = BoxCastAuth.from_api_key(api_key)
     try:
+        auth = BoxCastAuth.from_api_key(api_key)
         auth.get_token()
-    except requests.exceptions.RequestException as e:
+    except (ValueError, requests.exceptions.RequestException) as e:
         log(f"Authentication failed: {e}")
-        log("Run 'python boxcast.py setup' to reconfigure credentials.")
+        log(f'Run "{sys.executable}" boxcast.py setup to reconfigure credentials.')
         sys.exit(1)
     log("Authenticated.\n")
 
