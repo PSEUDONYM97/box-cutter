@@ -21,7 +21,7 @@
 
   {% if job.files %}
   <p class="files">
-    {% for f in job.files %}<a href="{{ f.href }}" download>{{ f.name.rsplit('.', 1)[-1]|upper }}</a>{% endfor %}
+    {% for f in job.files %}<a href="{{ f.href }}" download title="{{ f.name }}">{{ f.label }}</a>{% endfor %}
   </p>
   {% endif %}
 

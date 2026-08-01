@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="box-cutter-csrf" content="{{ csrf_token() }}">
   <title>Box Cutter</title>
   <link rel="stylesheet" href="{{ asset('app.css') }}">
 </head>
@@ -40,12 +41,17 @@
     </div>
   </div>
 
-  <div id="tray" class="tray" hidden>
+  {% set current_jobs = jobs|default([]) %}
+  <div id="tray" class="tray"{% if not current_jobs %} hidden{% endif %}>
     <div class="tray-head">
       <strong>Activity</strong>
       <button id="tray-toggle" class="linkish">hide</button>
     </div>
-    <div id="tray-body" class="tray-body"></div>
+    <div id="tray-body" class="tray-body">
+      {% for job in current_jobs %}
+        {% include "_job.html" %}
+      {% endfor %}
+    </div>
   </div>
 
   <div id="drawer" class="drawer" hidden>

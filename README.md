@@ -127,6 +127,9 @@ select broadcasts or channels visually:
 Then open `http://127.0.0.1:8823`. It uses the same saved credential, output
 directory, and analytics backend as the CLI/TUI. It binds to localhost only;
 keep the terminal open while using it and do not expose that port to a network.
+The output directory can be changed from the sidebar. Before a production
+export, confirm it is the actual MP4 archive root rather than an example,
+download, or Desktop path left over from another run.
 
 ### TUI (recommended)
 

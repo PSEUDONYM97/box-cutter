@@ -109,9 +109,16 @@ CSV.
 ## Localhost integration rules
 
 - Run full exports as background jobs.
+- Serialize export jobs so range-stamped files and detailed-viewer chunk
+  directories cannot collide.
 - Show the preparation phase; live account enumeration can take noticeable time.
-- Expose all returned artifact paths, including detailed viewer CSV and manifest.
+- Capture each job's resolved output root when it starts; later settings changes
+  must not break that job's artifact links.
+- Expose only the exact returned master JSON, summary CSV, detailed viewer CSV,
+  and manifest paths. Do not offer arbitrary files from the output directory.
 - Treat `complete == false` as a failed/incomplete job even when some files exist.
+- Restrict the service to localhost Host headers and require the per-process CSRF
+  token on every state-changing browser request.
 - Never return the API credential, OAuth bearer token, `admin_token`, or ingestion
   URLs to a browser.
 - Keep delete disabled until a complete archive has been independently checked.
@@ -119,16 +126,18 @@ CSV.
 ## Verification
 
 ```bash
-PYTHONPATH=. python tests/test_analytics.py -v
-python -m py_compile boxcast.py tui.py webapp.py tests/test_analytics.py
+PYTHONPATH=. python -m unittest discover -s tests -v
+python -m py_compile boxcast.py tui.py webapp.py tests/test_analytics.py tests/test_webapp.py
+node --check static/app.js
 ```
 
-The current suite has 23 passing tests covering date validation, pagination,
+The current suite has 52 passing tests covering date validation, pagination,
 timezone/DST boundaries, broadcast/channel request differences, selected
 channel isolation, nested JSON, weekly and combined viewer CSVs, partial
-failures, reruns, filename collisions, timeouts, rate limits, and
-credential-log redaction.
+failures, reruns, filename collisions, timeouts, rate limits,
+credential-log redaction, localhost request security, exact artifact access,
+job recovery, and export serialization.
 
-The local development config currently defaults to `./downloads`, which is not
-the completed Windows video archive. The user must choose the actual MP4 archive
-root at the save-directory prompt before the production run.
+The ignored local config is machine-specific and may point anywhere. Before a
+production run, confirm the output directory shown by the portal or prompt is
+the actual MP4 archive root; do not rely on an example or previously saved path.

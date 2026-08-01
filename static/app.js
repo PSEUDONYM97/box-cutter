@@ -11,6 +11,16 @@ const state = {
 
 const $ = (sel) => document.querySelector(sel);
 const surface = $("#surface");
+const csrfToken = document.querySelector(
+  'meta[name="box-cutter-csrf"]')?.content || "";
+
+function post(url, body) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "X-Box-Cutter-CSRF": csrfToken },
+    body,
+  });
+}
 
 function rangeParams() {
   const data = new FormData($("#range-form"));
@@ -183,7 +193,7 @@ surface.addEventListener("change", (e) => {
 
 surface.addEventListener("dblclick", (e) => {
   const card = e.target.closest(".selectable");
-  if (card) openDrawer(card.dataset.id);
+  if (card?.dataset.kind === "broadcast") openDrawer(card.dataset.id);
 });
 
 $("#act-clear").addEventListener("click", () => {
@@ -267,7 +277,7 @@ $("#drawer").addEventListener("click", async (e) => {
     note.textContent = "Waiting for the folder dialog…";
     try {
       const body = new URLSearchParams({ start: $("#outdir-input").value || "" });
-      const res = await fetch("/pick-directory", { method: "POST", body });
+      const res = await post("/pick-directory", body);
       const data = await res.json();
       if (data.path) {
         $("#outdir-input").value = data.path;
@@ -297,8 +307,7 @@ $("#drawer").addEventListener("click", async (e) => {
 $("#drawer").addEventListener("submit", async (e) => {
   if (e.target.id !== "outdir-form") return;
   e.preventDefault();
-  const res = await fetch("/settings/output-dir",
-                          { method: "POST", body: new FormData(e.target) });
+  const res = await post("/settings/output-dir", new FormData(e.target));
   const html = await res.text();
   if (res.ok) {
     $("#drawer-body").innerHTML = html;
@@ -324,7 +333,7 @@ $("#act-export").addEventListener("click", async (e) => {
                 card.dataset.id);
   });
   try {
-    const res = await fetch("/exports", { method: "POST", body });
+    const res = await post("/exports", body);
     addJob(await res.text());
     $("#act-clear").click();
   } finally {
@@ -346,7 +355,7 @@ $("#export-range").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
   btn.disabled = true;
   try {
-    const res = await fetch("/exports", { method: "POST", body: p });
+    const res = await post("/exports", p);
     addJob(await res.text());
   } finally {
     btn.disabled = false;
@@ -388,6 +397,8 @@ function watchJob(panel) {
   };
   source.onerror = () => source.close();
 }
+
+document.querySelectorAll('.job[data-state="running"]').forEach(watchJob);
 
 $("#tray-toggle").addEventListener("click", (e) => {
   const tray = $("#tray");

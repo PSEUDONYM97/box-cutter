@@ -12,9 +12,10 @@ exposed on a routable interface -- the stored BoxCast credential would be
 reachable by anyone who could open the page.
 """
 
+import hmac
 import json
 import os
-import queue
+import secrets
 import shutil
 import subprocess
 import sys
@@ -45,6 +46,46 @@ def asset(filename):
 HOST = "127.0.0.1"
 PORT = 8823
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+CSRF_TOKEN = secrets.token_urlsafe(32)
+ALLOWED_HOSTS = {
+    "127.0.0.1", "127.0.0.1:8823",
+    "localhost", "localhost:8823",
+    "[::1]", "[::1]:8823",
+}
+PRIMARY_ARTIFACT_FIELDS = (
+    ("Master JSON", "archive_path"),
+    ("Summary CSV", "summary_path"),
+    ("Viewer CSV", "viewer_csv_path"),
+    ("Viewer manifest", "viewer_csv_manifest_path"),
+)
+
+
+@app.template_global()
+def csrf_token():
+    """Return the process-local token required by mutating portal requests."""
+    return CSRF_TOKEN
+
+
+@app.before_request
+def protect_local_service():
+    """Reject DNS rebinding and cross-site writes to the localhost service."""
+    if request.host.lower() not in ALLOWED_HOSTS:
+        abort(400)
+    if request.method not in {"POST", "PUT", "PATCH", "DELETE"}:
+        return None
+    supplied = request.headers.get("X-Box-Cutter-CSRF", "")
+    if not hmac.compare_digest(supplied, CSRF_TOKEN):
+        abort(403)
+    return None
+
+
+@app.after_request
+def add_browser_security_headers(response):
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault(
+        "Content-Security-Policy", "frame-ancestors 'none'; base-uri 'self'")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +177,8 @@ def connection_status():
         "account": {
             "name": account.get("name", ""),
             "status": account.get("status", ""),
-            "timezone": account.get("timezone", ""),
+            "timezone": (account.get("time_zone")
+                         or account.get("timezone", "")),
             "channel_id": account.get("channel_id", ""),
         },
         "output_dir": str(output_dir(config)),
@@ -246,6 +288,7 @@ def channels_with_stats(session, start, end):
         account = boxcast.get_account_detail(session)
     except Exception:
         account = {}
+    timezone_name = account.get("time_zone") or "UTC"
 
     known = {c.get("channel_id") or c.get("id") for c in channels}
     account_id = account.get("channel_id")
@@ -263,7 +306,8 @@ def channels_with_stats(session, start, end):
         try:
             # Channels reject the viewer time series with a 422.
             return channel, boxcast.get_viewer_analytics(
-                session, cid, start, end, include_viewer_timeseries=False), None
+                session, cid, start, end, include_viewer_timeseries=False,
+                timezone_name=timezone_name), None
         except Exception as e:
             return channel, None, str(e)
 
@@ -284,15 +328,17 @@ def channels_with_stats(session, start, end):
 # Background jobs
 #
 # export_analytics is synchronous and sequential, so it runs on a worker
-# thread. Progress lives in a snapshot the SSE stream polls, which means a
-# browser refresh mid-export reattaches instead of orphaning the job.
+# thread. Progress lives in snapshots polled by SSE; recent jobs are rendered
+# again on page load so a browser refresh can reattach without restarting work.
 # ---------------------------------------------------------------------------
 
 class Job:
-    def __init__(self, kind, description):
+    def __init__(self, kind, description, output_root=None):
         self.id = uuid.uuid4().hex[:12]
         self.kind = kind
         self.description = description
+        self.output_root = (Path(output_root).resolve()
+                            if output_root is not None else None)
         self.state = "running"
         self.scope = ""
         self.label = ""
@@ -314,9 +360,12 @@ class Job:
 
     def finish(self, result):
         with self._lock:
-            self.state = "done"
+            self.state = "done" if result.get("complete") else "failed"
             self.result = result
             self.errors = result.get("errors", [])
+            if self.state == "failed":
+                self.message = (
+                    "Analytics export incomplete — do not delete BoxCast data.")
             self.finished_at = time.time()
 
     def fail(self, message):
@@ -345,13 +394,25 @@ class Job:
                 "error_count": len(self.errors),
             }
             if self.result:
-                root = output_dir()
-                data["files"] = [
-                    {"name": Path(p).name,
-                     "href": f"/downloads/{Path(p).relative_to(root).as_posix()}"}
-                    for p in (self.result.get("archive_path"),
-                              self.result.get("summary_path")) if p
-                ]
+                files = []
+                if self.output_root is not None:
+                    for label, field in PRIMARY_ARTIFACT_FIELDS:
+                        value = self.result.get(field)
+                        if not value:
+                            continue
+                        path = Path(value).resolve()
+                        try:
+                            relative = path.relative_to(self.output_root)
+                        except ValueError:
+                            continue
+                        files.append({
+                            "label": label,
+                            "name": path.name,
+                            "href": (
+                                f"/jobs/{self.id}/downloads/"
+                                f"{relative.as_posix()}"),
+                        })
+                data["files"] = files
                 data["counts"] = {
                     "broadcasts_found": self.result.get("broadcasts_found", 0),
                     "broadcasts_exported": self.result.get("broadcasts_exported", 0),
@@ -363,6 +424,7 @@ class Job:
 
 _jobs = {}
 _jobs_lock = threading.Lock()
+_export_lock = threading.Lock()
 
 # Last rendered listing, so the detail drawer opens without a second API call.
 _seen = {}
@@ -378,6 +440,14 @@ def register(job):
 def get_job(job_id):
     with _jobs_lock:
         return _jobs.get(job_id)
+
+
+def current_job_snapshots():
+    """Return newest-first job state for browser refresh reattachment."""
+    with _jobs_lock:
+        jobs = list(_jobs.values())
+    jobs.sort(key=lambda job: job.started_at, reverse=True)
+    return [job.snapshot() for job in jobs[:20]]
 
 
 def start_analytics_export(start, end, broadcast_ids=None, channel_ids=None):
@@ -404,17 +474,21 @@ def start_analytics_export(start, end, broadcast_ids=None, channel_ids=None):
         b_ids = None
         c_ids = None
 
-    job = register(Job("analytics", description))
+    config = get_config()
+    export_root = output_dir(config)
+    job = register(Job("analytics", description, export_root))
 
     def run():
         try:
-            config = get_config()
-            result = boxcast.export_analytics(
-                get_auth(), config, start, end, output_dir(config),
-                progress_callback=job.progress,
-                broadcast_ids=b_ids,
-                channel_ids=c_ids,
-                include_channels=(not picked) or bool(channel_ids))
+            job.progress("queued", 0, 1,
+                         "Waiting for the analytics export slot")
+            with _export_lock:
+                result = boxcast.export_analytics(
+                    get_auth(), config, start, end, export_root,
+                    progress_callback=job.progress,
+                    broadcast_ids=b_ids,
+                    channel_ids=c_ids,
+                    include_channels=(not picked) or bool(channel_ids))
             job.finish(result)
         except Exception as e:
             job.fail(str(e))
@@ -433,7 +507,8 @@ def index():
     return render_template("index.html",
                            status=connection_status(),
                            default_start=boxcast.ANALYTICS_START_DATE,
-                           default_end=today)
+                           default_end=today,
+                           jobs=current_job_snapshots())
 
 
 @app.route("/fragments/broadcasts")
@@ -447,7 +522,10 @@ def fragment_broadcasts():
     try:
         config = get_config()
         session = get_auth().session()
-        raw = boxcast.fetch_broadcasts(session, start, end)
+        account = boxcast.get_account_detail(session)
+        timezone_name = account.get("time_zone") or "UTC"
+        raw = boxcast.fetch_broadcasts(
+            session, start, end, timezone_name=timezone_name)
     except Exception as e:
         return render_template("_error.html", message=str(e)), 502
     rows = [public_broadcast(bc, config) for bc in raw]
@@ -545,11 +623,16 @@ def native_directory_dialog(start=None):
                   f'default location POSIX file {json.dumps(start)})')
         cmd = ["osascript", "-e", script]
     elif os.name == "nt":
+        # PowerShell single-quoted strings do not interpolate $() or variables;
+        # embedded apostrophes are represented by two apostrophes.  Do not use
+        # Python repr here because it may choose an interpolating double-quoted
+        # PowerShell string for paths that contain an apostrophe.
+        powershell_start = start.replace("'", "''")
         ps = (
             "Add-Type -AssemblyName System.Windows.Forms;"
             "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
             "$d.Description = 'Choose the Box Cutter output directory';"
-            f"$d.SelectedPath = {start!r};"
+            f"$d.SelectedPath = '{powershell_start}';"
             "$d.ShowNewFolderButton = $true;"
             "if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }"
         )
@@ -729,18 +812,26 @@ def job_events(job_id):
                              "X-Accel-Buffering": "no"})
 
 
-@app.route("/downloads/<path:relpath>")
-def download(relpath):
-    """Serve an export artifact, confined to the configured output directory."""
-    root = output_dir()
+@app.route("/jobs/<job_id>/downloads/<path:relpath>")
+def job_download(job_id, relpath):
+    """Serve only the primary artifacts returned by this exact export job."""
+    job = get_job(job_id)
+    if not job or job.output_root is None or not job.result:
+        abort(404)
+    root = job.output_root.resolve()
     target = (root / relpath).resolve()
     try:
-        target.relative_to(root)
+        relative = target.relative_to(root)
     except ValueError:
         abort(404)
-    if not target.is_file():
+    allowed = {
+        Path(job.result[field]).resolve()
+        for _, field in PRIMARY_ARTIFACT_FIELDS
+        if job.result.get(field)
+    }
+    if target not in allowed or not target.is_file():
         abort(404)
-    return send_from_directory(root, relpath, as_attachment=True)
+    return send_from_directory(root, relative.as_posix(), as_attachment=True)
 
 
 def validate_range(start, end):
