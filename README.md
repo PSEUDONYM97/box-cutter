@@ -15,6 +15,7 @@ Box Cutter connects to your BoxCast account and lets you bulk download archived 
 - **Interactive TUI** - guided menus, no flags to memorize
 - **Parallel downloads** - adjustable speed on the fly (press +/- during download)
 - **Resume-safe** - stop and restart anytime, picks up where it left off
+- **Analytics export** - archive full broadcast and channel analytics, including viewer time series
 - **File verification** - byte-for-byte size check against BoxCast CDN + MP4 integrity validation
 - **Auto-fix** - re-downloads corrupt or partial files automatically
 - **Smart delete protection** - flags funerals, CR testimonies, and non-Sunday events before deletion
@@ -29,8 +30,9 @@ Box Cutter connects to your BoxCast account and lets you bulk download archived 
 curl -L https://github.com/PSEUDONYM97/boxcast/archive/refs/heads/master.zip -o boxcast.zip
 tar -xf boxcast.zip
 cd boxcast-master
-pip install -r requirements.txt
-python tui.py
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python tui.py
 ```
 
 ### Mac
@@ -39,8 +41,9 @@ python tui.py
 curl -L https://github.com/PSEUDONYM97/boxcast/archive/refs/heads/master.zip -o boxcast.zip
 unzip boxcast.zip
 cd boxcast-master
-pip3 install -r requirements.txt
-python3 tui.py
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python tui.py
 ```
 
 First run walks you through setup: API key, output directory, venue names, filename preferences.
@@ -57,6 +60,12 @@ First run walks you through setup: API key, output directory, venue names, filen
 1. **Fetch** - pull broadcast list from BoxCast for a date range (preset or custom)
 2. **Select** - filter by venue, day of week (Sundays vs special events), or pick individually
 3. **Act** - download, verify, or delete the selected broadcasts
+
+You can also choose **Export analytics** from the main menu at any time. It
+defaults to `2020-01-01` through today and to the same root folder as the MP4
+archive. The export gets every broadcast in that range and every channel on the
+account. It also preserves BoxCast's detailed viewer CSV report in consecutive
+seven-day windows, which is the maximum range BoxCast allows per request.
 
 The app chains these steps together so you stay in flow instead of bouncing back to a menu.
 
@@ -100,7 +109,27 @@ When deleting broadcasts from BoxCast:
 - Must type DELETE in all caps to confirm
 - Local downloaded files are never affected
 
-## Two Interfaces
+## Three Interfaces
+
+### Local portal (optional)
+
+Run the browser console instead of the terminal UI when you want to browse and
+select broadcasts or channels visually:
+
+```bash
+# Windows
+.venv\Scripts\python webapp.py
+
+# Mac/Linux
+.venv/bin/python webapp.py
+```
+
+Then open `http://127.0.0.1:8823`. It uses the same saved credential, output
+directory, and analytics backend as the CLI/TUI. It binds to localhost only;
+keep the terminal open while using it and do not expose that port to a network.
+The output directory can be changed from the sidebar. Before a production
+export, confirm it is the actual MP4 archive root rather than an example,
+download, or Desktop path left over from another run.
 
 ### TUI (recommended)
 
@@ -116,10 +145,41 @@ Interactive guided menus with arrow-key navigation, progress bars, and color-cod
 python boxcast.py list --start 2020-01-01 --end 2020-12-31
 python boxcast.py download --start 2020-01-01 --end 2020-12-31 --output ./archive
 python boxcast.py verify --start 2020-01-01 --end 2020-12-31 --output ./archive --fix
+python boxcast.py analytics --start 2020-01-01 --end 2020-12-31 --output ./archive
 python boxcast.py delete --start 2020-01-01 --end 2020-12-31 --dry-run
 ```
 
 Full flag-based interface for automation and scripting. Run any command with `--help` for options.
+
+### Analytics Files
+
+Analytics are kept in JSON because BoxCast returns nested data such as daily
+viewer time series, playback/device breakdowns, and geography. The individual
+broadcast files are named beside the corresponding MP4 using the same stem:
+`yyyy-mm-dd BroadcastName.analytics.json`. Channel files are named `Channel
+Name [channel-id].analytics.json`.
+
+Each run also creates two range-stamped files in the selected output directory:
+
+- `analytics_export_YYYYMMDD_HHMMSS_START_to_END.json` - one complete,
+  lossless archive containing all broadcast and channel API responses.
+- `analytics_export_YYYYMMDD_HHMMSS_START_to_END.csv` - a spreadsheet-friendly
+  scalar summary. Refer to the JSON when you need nested detail.
+- `analytics_export_..._viewer_details.csv` - all detailed viewer rows available
+  from the account channel, combined without changing the columns.
+- `analytics_export_..._viewer_details.manifest.json` - the detailed-export
+  status, columns, row count, and every requested seven-day window.
+- `analytics_export_..._viewer_csv/` - BoxCast's untouched original CSV response
+  for each seven-day window.
+
+An export is safe to rely on only when the app says **Analytics Export
+Complete** and every found/exported count matches. An incomplete export exits
+the CLI with a nonzero status and the TUI says **DO NOT DELETE BOXCAST DATA**.
+
+BoxCast notes that detailed viewer rows can be delayed by up to 24 hours. Its
+automatic account channel covers non-private broadcasts; private broadcasts are
+still preserved in the per-broadcast aggregate JSON, but BoxCast does not return
+their individual viewer rows through the account-channel CSV export.
 
 ## Configuration
 
@@ -148,6 +208,8 @@ Your API key has two parts separated by a colon:
 |------|---------|---------|
 | `tui.py` | Interactive TUI (primary interface) | Yes |
 | `boxcast.py` | Backend + CLI | Yes |
+| `webapp.py` | Optional localhost portal adapter | Yes |
+| `templates/`, `static/` | Local portal HTML, CSS, and JavaScript | Yes |
 | `boxcast_config.json` | Your credentials and settings | No (gitignored) |
 | `boxcast_config.example.json` | Config template | Yes |
 | `boxcast.log` | Activity log | No (gitignored) |

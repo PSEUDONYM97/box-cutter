@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block content %}
+
+<header class="toolbar">
+  <div class="toolbar-row">
+    <h2 id="view-title">Broadcasts</h2>
+    <div class="spacer"></div>
+    <input type="search" id="search" placeholder="Search by name" autocomplete="off">
+  </div>
+
+  <form id="range-form" class="toolbar-row filters">
+    <label>From <input type="date" name="start" value="{{ default_start }}"></label>
+    <label>To <input type="date" name="end" value="{{ default_end }}"></label>
+    <label data-broadcast-filter>Venue
+      <select id="venue-filter"><option value="">All</option></select>
+    </label>
+    <label data-broadcast-filter>Days
+      <select id="day-filter">
+        <option value="">All</option>
+        <option value="Sun">Sundays only</option>
+        <option value="special">Special events only</option>
+      </select>
+    </label>
+    <button type="button" id="reload" class="primary">Load</button>
+    <button type="button" id="export-range" class="ghost"
+            title="Export analytics for every broadcast and channel in this range">
+      Export whole range
+    </button>
+  </form>
+</header>
+
+<section id="surface" class="surface">
+  <div class="empty">
+    <p class="big">Nothing loaded yet</p>
+    <p>Pick a date range and hit Load to browse the account.</p>
+  </div>
+</section>
+
+<div id="actionbar" class="actionbar" hidden>
+  <span id="sel-count" class="sel-count"></span>
+  <button id="act-export" class="primary">Export analytics</button>
+  <button id="act-clear" class="ghost">Clear</button>
+</div>
+
+{% endblock %}

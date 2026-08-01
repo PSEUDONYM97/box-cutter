@@ -23,6 +23,7 @@ Commands:
     setup     First-time setup (or reconfigure credentials)
     list      List broadcasts in a date range with venue tagging
     download  Download broadcasts as MP4 files
+    analytics Export complete broadcast and channel viewer analytics
     delete    Delete broadcasts from BoxCast (with safety protections)
 
 Run with --help for full usage info.
@@ -30,21 +31,25 @@ See README.md for setup and configuration guide.
 """
 
 __author__ = "Jared Williams (VibeLight Media)"
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 import argparse
 import csv
+import io
 import json
 import logging
 import os
+import re
 import signal
 import sys
 import threading
 import time
 import requests
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, date
+from datetime import datetime, date, timedelta
+from functools import lru_cache
 from pathlib import Path
+from dateutil import tz as dateutil_tz
 
 # Global shutdown flag - threads check this to stop cleanly
 _shutdown = threading.Event()
@@ -82,6 +87,18 @@ SPEED_PROFILES = {"low": 2, "medium": 5, "max": 10}
 DEFAULT_SPEED = "medium"
 MAX_RETRIES = 3
 RETRY_DELAY = 3
+REQUEST_TIMEOUT = (10, 60)
+ANALYTICS_START_DATE = "2020-01-01"
+VIEWER_CSV_CHUNK_DAYS = 7
+ACCOUNT_TIMEZONE_ALIASES = {
+    "Pacific Time (US & Canada)": "America/Los_Angeles",
+    "Mountain Time (US & Canada)": "America/Denver",
+    "Central Time (US & Canada)": "America/Chicago",
+    "Eastern Time (US & Canada)": "America/New_York",
+    "Arizona": "America/Phoenix",
+    "Alaska": "America/Anchorage",
+    "Hawaii": "Pacific/Honolulu",
+}
 
 
 # ---------------------------------------------------------------------------
@@ -177,6 +194,7 @@ class BoxCastAuth:
             auth=(self.client_id, self.client_secret),
             data={"grant_type": "client_credentials"},
             headers={"Accept": "application/json"},
+            timeout=REQUEST_TIMEOUT,
         )
         resp.raise_for_status()
         data = resp.json()
@@ -204,6 +222,7 @@ def api_call(method, url, session=None, retries=MAX_RETRIES, **kwargs):
     """Make an API call with automatic retry on failure."""
     caller = session or requests
     last_err = None
+    kwargs.setdefault("timeout", REQUEST_TIMEOUT)
 
     for attempt in range(1, retries + 1):
         try:
@@ -211,7 +230,22 @@ def api_call(method, url, session=None, retries=MAX_RETRIES, **kwargs):
 
             # Handle rate limiting
             if resp.status_code == 429:
-                wait = int(resp.headers.get("Retry-After", RETRY_DELAY * attempt))
+                try:
+                    resp.raise_for_status()
+                except requests.exceptions.RequestException as e:
+                    last_err = e
+                else:
+                    last_err = requests.exceptions.HTTPError(
+                        "429 Too Many Requests", response=resp)
+
+                if attempt >= retries:
+                    break
+
+                try:
+                    wait = max(0, int(resp.headers.get(
+                        "Retry-After", RETRY_DELAY * attempt)))
+                except (TypeError, ValueError):
+                    wait = RETRY_DELAY * attempt
                 log(f"    Rate limited, waiting {wait}s...")
                 time.sleep(wait)
                 continue
@@ -225,24 +259,46 @@ def api_call(method, url, session=None, retries=MAX_RETRIES, **kwargs):
                 log(f"    Retry {attempt}/{retries} after error: {e}")
                 time.sleep(RETRY_DELAY * attempt)
 
-    raise last_err
+    if last_err is not None:
+        raise last_err
+    raise RuntimeError(f"API request failed after {retries} attempts: {method} {url}")
 
 
 # ---------------------------------------------------------------------------
 # Venue detection
 # ---------------------------------------------------------------------------
 
+@lru_cache(maxsize=256)
+def _pattern_matcher(pattern):
+    """Compile a venue pattern that matches whole words only.
+
+    Plain substring matching silently swallows longer words: a venue pattern
+    of "test" claimed every "Testimony" broadcast, and "cr" would claim
+    "Cross".  A letter on either side of the match therefore disqualifies it,
+    while digits and punctuation do not -- "NextGen" should still match
+    "NextGen2", and patterns like "next-gen" must keep working.
+    """
+    return re.compile(r"(?<![a-z])" + re.escape(pattern.lower()) + r"(?![a-z])")
+
+
+def pattern_matches(pattern, name):
+    """True when pattern occurs in name as a whole word."""
+    if not pattern:
+        return False
+    return bool(_pattern_matcher(pattern).search(name))
+
+
 def detect_venue(broadcast, config):
     """Classify broadcast into a venue based on name patterns.
     Supports both the new generic venues list and legacy nextgen_* fields."""
-    name = broadcast.get("name", "").lower()
+    name = (broadcast.get("name") or "").lower()
 
     # New generic venue system
     venues = config.get("venues")
     if venues:
         for venue in venues:
             for pattern in venue.get("patterns", []):
-                if pattern.lower() in name:
+                if pattern_matches(pattern, name):
                     return venue["name"]
         return config.get("default_venue", "Main")
 
@@ -252,7 +308,7 @@ def detect_venue(broadcast, config):
         return config.get("venue_alt", "NextGen")
 
     for pattern in config.get("nextgen_patterns", []):
-        if pattern.lower() in name:
+        if pattern_matches(pattern, name):
             return config.get("venue_alt", "NextGen")
 
     return config.get("venue_main", "Main")
@@ -262,12 +318,35 @@ def detect_venue(broadcast, config):
 # API functions
 # ---------------------------------------------------------------------------
 
-def fetch_broadcasts(session, start_date, end_date):
+def account_timezone(timezone_name):
+    """Resolve BoxCast's account timezone label to a real timezone."""
+    requested = timezone_name or "UTC"
+    resolved_name = ACCOUNT_TIMEZONE_ALIASES.get(requested, requested)
+    timezone = dateutil_tz.gettz(resolved_name)
+    if timezone is None:
+        raise ValueError(f"Unsupported BoxCast account timezone: {requested}")
+    return timezone
+
+
+def date_range_bounds(start_date, end_date, timezone_name="UTC"):
+    """Return inclusive ISO-8601 day bounds in the account's timezone."""
+    timezone = account_timezone(timezone_name)
+    start = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=timezone)
+    end = datetime.strptime(end_date, "%Y-%m-%d").replace(
+        hour=23, minute=59, second=59, tzinfo=timezone)
+
+    def format_iso(value):
+        return value.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    return format_iso(start), format_iso(end)
+
+
+def fetch_broadcasts(session, start_date, end_date, timezone_name="UTC"):
     """Fetch all broadcasts in date range with full pagination."""
     broadcasts = []
     page = 0
-    start_iso = f"{start_date}T00:00:00Z"
-    end_iso = f"{end_date}T23:59:59Z"
+    start_iso, end_iso = date_range_bounds(
+        start_date, end_date, timezone_name)
 
     while True:
         resp = api_call("GET", f"{API_BASE}/account/broadcasts", session=session,
@@ -294,6 +373,59 @@ def fetch_broadcasts(session, start_date, end_date):
             break
 
     return broadcasts
+
+
+def fetch_channels(session):
+    """Fetch every channel on the account, following pagination when present."""
+    channels = []
+    page = 0
+
+    while True:
+        resp = api_call("GET", f"{API_BASE}/account/channels", session=session,
+                        params={"l": PAGE_SIZE, "p": page})
+        batch = resp.json()
+        if not batch:
+            break
+        channels.extend(batch)
+
+        pag_header = resp.headers.get("X-Pagination")
+        if not pag_header:
+            break
+        pag = json.loads(pag_header)
+        if pag.get("next") is None:
+            break
+        page = pag["next"]
+
+    return channels
+
+
+def get_account_detail(session):
+    """Get the account record, including its automatic all-broadcasts channel."""
+    return api_call("GET", f"{API_BASE}/account", session=session).json()
+
+
+def get_viewer_analytics(session, resource_id, start_date, end_date,
+                         include_viewer_timeseries=True,
+                         timezone_name="UTC"):
+    """Get the complete viewer-analytics response for a broadcast or channel.
+
+    BoxCast uses the same endpoint for both resource types.  The caller keeps
+    the resource type so the exported files remain clear to a person later.
+
+    The viewer time series is only valid for broadcasts.  Asking for it on a
+    channel makes BoxCast reject the whole request with a 422, so channel
+    callers must pass include_viewer_timeseries=False.
+    """
+    since, until = date_range_bounds(start_date, end_date, timezone_name)
+    params = {"since": since, "until": until}
+    if include_viewer_timeseries:
+        params["include_viewer_timeseries"] = "true"
+
+    return api_call(
+        "GET", f"{API_BASE}/account/viewer_analytics/{resource_id}",
+        session=session,
+        params=params,
+    ).json()
 
 
 def get_broadcast_detail(session, broadcast_id):
@@ -447,6 +579,48 @@ def resolve_filepath(output_dir, broadcast, venue, taken_paths, config,
 
     taken_paths.add(str(filepath))
     return filepath
+
+
+def make_analytics_filename(broadcast, venue, config):
+    """Use the video filename's stem for a broadcast analytics JSON file."""
+    video_filename = make_filename(broadcast, venue, config)
+    return f"{Path(video_filename).stem}.analytics.json"
+
+
+def resolve_analytics_filepath(output_dir, broadcast, venue, taken_paths, config):
+    """Return a unique analytics path beside the broadcast's video location."""
+    base = make_analytics_filename(broadcast, venue, config)
+    stem = base[:-len(".analytics.json")]
+
+    if config.get("venues"):
+        target_dir = output_dir / venue
+    else:
+        target_dir = output_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    filepath = target_dir / base
+    counter = 1
+    while str(filepath) in taken_paths or filepath.exists():
+        counter += 1
+        filepath = target_dir / f"{stem}-{counter}.analytics.json"
+
+    taken_paths.add(str(filepath))
+    return filepath
+
+
+def unique_export_path(filepath):
+    """Avoid replacing a previous analytics snapshot with the same filename."""
+    if not filepath.exists():
+        return filepath
+
+    suffix = "".join(filepath.suffixes)
+    stem = filepath.name[:-len(suffix)] if suffix else filepath.name
+    counter = 2
+    while True:
+        candidate = filepath.with_name(f"{stem}-{counter}{suffix}")
+        if not candidate.exists():
+            return candidate
+        counter += 1
 
 
 # ---------------------------------------------------------------------------
@@ -936,6 +1110,582 @@ def cmd_details(args, auth, config):
     log(f"\nDetails saved ({len(details)} broadcasts): {report_path.resolve()}")
 
 
+# ---------------------------------------------------------------------------
+# Analytics export
+# ---------------------------------------------------------------------------
+
+def _write_json(filepath, data):
+    """Write UTF-8 JSON with stable, readable formatting."""
+    filepath.parent.mkdir(parents=True, exist_ok=True)
+    with open(filepath, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+
+
+def _analytics_document(resource_type, resource, analytics, start_date, end_date,
+                        exported_at, timezone_name="UTC"):
+    """Wrap the untouched API response with enough context to use it offline."""
+    return {
+        "export": {
+            "format": "box-cutter-analytics-v1",
+            "exported_at": exported_at,
+            "requested_range": {
+                "start": start_date,
+                "end": end_date,
+                "timezone": timezone_name,
+            },
+            # Only broadcasts accept the time-series option; see
+            # get_viewer_analytics.
+            "include_viewer_timeseries": resource_type == "broadcast",
+        },
+        "resource": {
+            "type": resource_type,
+            "id": resource.get("id", ""),
+            "name": resource.get("name", ""),
+            "channel_id": resource.get("channel_id", ""),
+            "starts_at": resource.get("starts_at", ""),
+        },
+        # Keep BoxCast's response intact. Nested maps and time-series arrays
+        # cannot be flattened into a conventional CSV without losing shape.
+        "analytics": analytics,
+    }
+
+
+def _analytics_summary_row(resource_type, resource, analytics):
+    """Return the scalar part of an analytics response for the companion CSV."""
+    row = {
+        "Resource_Type": resource_type,
+        "Resource_ID": resource.get("id", ""),
+        "Resource_Name": resource.get("name", ""),
+        "Broadcast_Starts_At": resource.get("starts_at", ""),
+        "Channel_ID": resource.get("channel_id", ""),
+    }
+    for key, value in analytics.items():
+        if not isinstance(value, (dict, list)):
+            row[key] = value
+    return row
+
+
+def _write_analytics_summary_csv(filepath, rows):
+    """Write a spreadsheet-friendly scalar summary without replacing raw JSON."""
+    base_fields = [
+        "Resource_Type", "Resource_ID", "Resource_Name",
+        "Broadcast_Starts_At", "Channel_ID",
+    ]
+    fields = list(base_fields)
+    for row in rows:
+        for key in row:
+            if key not in fields:
+                fields.append(key)
+
+    with open(filepath, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def viewer_csv_windows(start_date, end_date, timezone_name):
+    """Split an inclusive local-date range into BoxCast's seven-day windows."""
+    timezone = account_timezone(timezone_name)
+    current = datetime.strptime(start_date, "%Y-%m-%d").date()
+    final = datetime.strptime(end_date, "%Y-%m-%d").date() + timedelta(days=1)
+    windows = []
+
+    def at_midnight(value):
+        moment = datetime.combine(value, datetime.min.time()).replace(
+            tzinfo=timezone)
+        return moment.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    while current < final:
+        until = min(current + timedelta(days=VIEWER_CSV_CHUNK_DAYS), final)
+        windows.append({
+            "start": current.isoformat(),
+            "end": (until - timedelta(days=1)).isoformat(),
+            "since": at_midnight(current),
+            "until": at_midnight(until),
+        })
+        current = until
+
+    return windows
+
+
+def export_granular_viewer_csv(session, resource_id, start_date, end_date,
+                               output_dir, archive_stem, timezone_name,
+                               progress_callback=None):
+    """Preserve Dashboard-equivalent viewer rows in raw chunks and one CSV."""
+    windows = viewer_csv_windows(start_date, end_date, timezone_name)
+    chunk_dir = output_dir / f"{archive_stem}_viewer_csv"
+    combined_path = output_dir / f"{archive_stem}_viewer_details.csv"
+    manifest_path = output_dir / f"{archive_stem}_viewer_details.manifest.json"
+    chunks = []
+    errors = []
+    columns = None
+    row_count = 0
+    combined_file = None
+    combined_writer = None
+
+    try:
+        for index, window in enumerate(windows, 1):
+            label = f"{window['start']} to {window['end']}"
+            if progress_callback:
+                progress_callback("viewer-csv", index, len(windows), label)
+
+            chunk_path = None
+            chunk_record = None
+            try:
+                response = api_call(
+                    "GET",
+                    f"{API_BASE}/account/viewer_analytics/{resource_id}/export",
+                    session=session,
+                    params={
+                        "since": window["since"],
+                        "until": window["until"],
+                    },
+                )
+                chunk_dir.mkdir(parents=True, exist_ok=True)
+                chunk_path = chunk_dir / (
+                    f"viewer_analytics_{window['start']}_to_"
+                    f"{window['end']}.csv")
+                with open(chunk_path, "wb") as chunk_file:
+                    chunk_file.write(response.content)
+                chunk_record = {
+                    **window,
+                    "file": str(chunk_path.relative_to(output_dir)),
+                    "rows": None,
+                    "combined": False,
+                    "content_disposition": response.headers.get(
+                        "Content-Disposition", ""),
+                }
+
+                text = response.content.decode("utf-8-sig")
+                reader = csv.reader(io.StringIO(text, newline=""))
+                header = next(reader, None)
+                if not header:
+                    raise ValueError("BoxCast returned an empty CSV response")
+                if columns is None:
+                    columns = header
+                    combined_path.parent.mkdir(parents=True, exist_ok=True)
+                    combined_file = open(
+                        combined_path, "w", newline="", encoding="utf-8")
+                    combined_writer = csv.writer(combined_file)
+                    combined_writer.writerow(columns)
+                elif header != columns:
+                    raise ValueError(
+                        "BoxCast changed CSV columns during the export")
+
+                rows = list(reader)
+                combined_writer.writerows(rows)
+                row_count += len(rows)
+                chunk_record["rows"] = len(rows)
+                chunk_record["combined"] = True
+                chunks.append(chunk_record)
+            except Exception as e:
+                if chunk_record is not None:
+                    chunks.append(chunk_record)
+                errors.append({
+                    "scope": "viewer-csv",
+                    "start": window["start"],
+                    "end": window["end"],
+                    "error": str(e),
+                })
+    finally:
+        if combined_file is not None:
+            combined_file.close()
+
+    complete = not errors and len(chunks) == len(windows)
+    status = "complete" if complete else ("partial" if chunks else "failed")
+    manifest = {
+        "export": {
+            "format": "box-cutter-viewer-csv-v1",
+            "status": status,
+            "requested_range": {
+                "start": start_date,
+                "end": end_date,
+                "timezone": timezone_name,
+            },
+            "source": (
+                "/account/viewer_analytics/{account_channel_id}/export"),
+            "notes": [
+                "BoxCast reports Viewed At values in GMT.",
+                "BoxCast documents that viewer rows may be delayed up to 24 hours.",
+                "The automatic account channel covers non-private broadcasts.",
+            ],
+        },
+        "resource": {"type": "account-channel", "id": resource_id},
+        "chunks_expected": len(windows),
+        "chunks_exported": len(chunks),
+        "rows_exported": row_count,
+        "columns": columns or [],
+        "combined_file": (
+            str(combined_path.relative_to(output_dir)) if columns else None),
+        "chunks": chunks,
+        "errors": errors,
+    }
+    _write_json(manifest_path, manifest)
+    return {
+        "complete": complete,
+        "status": status,
+        "chunks_expected": len(windows),
+        "chunks_exported": len(chunks),
+        "rows_exported": row_count,
+        "errors": errors,
+        "combined_path": combined_path if columns else None,
+        "manifest_path": manifest_path,
+        "chunk_dir": chunk_dir,
+    }
+
+
+def export_analytics(auth, config, start_date, end_date, output_dir,
+                     progress_callback=None, broadcast_ids=None,
+                     include_channels=True, include_viewer_csv=None,
+                     channel_ids=None):
+    """Export complete broadcast and channel analytics for an inclusive date range.
+
+    The JSON files are the aggregate archival source of truth.  A summary CSV
+    is also written for quick sorting in Excel or Numbers, but it intentionally
+    holds only scalar values; the JSON retains every nested metric and time
+    series. Full exports also preserve Dashboard-equivalent viewer rows as raw
+    seven-day CSV chunks plus one combined CSV.
+
+    Pass broadcast_ids to export only those broadcasts, which is how the web
+    portal exports a hand-picked selection.  The date range still bounds the
+    analytics window itself, so it is always required.  include_channels=False
+    skips the account's channels when only broadcasts were selected, and
+    channel_ids narrows them the same way broadcast_ids narrows broadcasts.
+    """
+    try:
+        start = datetime.strptime(start_date, "%Y-%m-%d").date()
+        end = datetime.strptime(end_date, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError("Dates must use YYYY-MM-DD format.")
+    if start > end:
+        raise ValueError("Start date must be on or before end date.")
+
+    if include_viewer_csv is None:
+        include_viewer_csv = broadcast_ids is None and include_channels
+
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    exported_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    timestamp = datetime.now().astimezone().strftime("%Y%m%d_%H%M%S")
+    archive_stem = f"analytics_export_{timestamp}_{start_date}_to_{end_date}"
+    archive_path = output_dir / f"{archive_stem}.json"
+    summary_path = output_dir / f"{archive_stem}.csv"
+    if archive_path.exists() or summary_path.exists():
+        counter = 2
+        while True:
+            candidate_stem = f"{archive_stem}-{counter}"
+            candidate_archive = output_dir / f"{candidate_stem}.json"
+            candidate_summary = output_dir / f"{candidate_stem}.csv"
+            if not candidate_archive.exists() and not candidate_summary.exists():
+                archive_stem = candidate_stem
+                archive_path = candidate_archive
+                summary_path = candidate_summary
+                break
+            counter += 1
+    session = auth.session()
+    errors = []
+
+    def report_preflight(label):
+        if progress_callback:
+            progress_callback("preparing", 0, 1, label)
+
+    report_preflight("Fetching account details")
+    try:
+        auth.refresh_session(session)
+        account = get_account_detail(session)
+    except Exception as e:
+        account = {}
+        errors.append({"scope": "account", "error": str(e)})
+
+    timezone_name = account.get("time_zone") or "UTC"
+    try:
+        account_timezone(timezone_name)
+    except ValueError as e:
+        errors.append({"scope": "account-timezone", "error": str(e)})
+        timezone_name = "UTC"
+
+    # Pull every account channel and the account's automatic all-broadcasts
+    # channel. A broadcast's channel_id is its own viewer channel, not a
+    # shortcut to an account channel, so it must not be added here.
+    report_preflight("Fetching broadcast list")
+    try:
+        broadcasts = fetch_broadcasts(
+            session, start_date, end_date, timezone_name)
+        if broadcast_ids is not None:
+            wanted = set(broadcast_ids)
+            broadcasts = [b for b in broadcasts if b.get("id") in wanted]
+            missing = sorted(wanted - {
+                b.get("id") for b in broadcasts if b.get("id")})
+            if missing:
+                errors.append({
+                    "scope": "broadcast-selection",
+                    "missing_ids": missing,
+                    "error": "Some selected broadcasts were not found",
+                })
+    except Exception as e:
+        broadcasts = []
+        errors.append({"scope": "broadcast-list", "error": str(e)})
+
+    report_preflight("Fetching channel list")
+    try:
+        channels = fetch_channels(session) if include_channels else []
+    except Exception as e:
+        channels = []
+        errors.append({"scope": "channel-list", "error": str(e)})
+
+    channels_by_id = {
+        (channel.get("channel_id") or channel.get("id")): channel
+        for channel in channels
+        if channel.get("channel_id") or channel.get("id")
+    }
+    account_channel_id = account.get("channel_id")
+    if (include_channels and account_channel_id
+            and account_channel_id not in channels_by_id):
+        account_name = account.get("name") or "Account"
+        channels_by_id[account_channel_id] = {
+            "id": account_channel_id,
+            "channel_id": account_channel_id,
+            "name": f"{account_name} (all broadcasts)",
+        }
+
+    if channel_ids is not None:
+        wanted = set(channel_ids)
+        channels_by_id = {cid: c for cid, c in channels_by_id.items()
+                          if cid in wanted}
+        missing = sorted(wanted - set(channels_by_id))
+        if missing:
+            errors.append({
+                "scope": "channel-selection",
+                "missing_ids": missing,
+                "error": "Some selected channels were not found",
+            })
+
+    total = len(broadcasts) + len(channels_by_id)
+    completed = 0
+
+    def report_progress(scope, label):
+        if progress_callback:
+            progress_callback(scope, completed, total, label)
+
+    documents = {"broadcasts": [], "channels": []}
+    summary_rows = []
+    analytics_paths = set()
+
+    for broadcast in broadcasts:
+        completed += 1
+        name = broadcast.get("name") or broadcast.get("id", "Unnamed broadcast")
+        report_progress("broadcast", name)
+        try:
+            auth.refresh_session(session)
+            analytics = get_viewer_analytics(session, broadcast["id"],
+                                             start_date, end_date,
+                                             timezone_name=timezone_name)
+            document = _analytics_document("broadcast", broadcast, analytics,
+                                           start_date, end_date, exported_at,
+                                           timezone_name)
+            documents["broadcasts"].append(document)
+            summary_rows.append(_analytics_summary_row("broadcast", broadcast,
+                                                        analytics))
+            venue = detect_venue(broadcast, config)
+            filepath = resolve_analytics_filepath(
+                output_dir, broadcast, venue, analytics_paths, config)
+            _write_json(filepath, document)
+            document["export_file"] = str(filepath.relative_to(output_dir))
+        except Exception as e:
+            errors.append({
+                "scope": "broadcast",
+                "id": broadcast.get("id", ""),
+                "name": name,
+                "error": str(e),
+            })
+
+    for channel in channels_by_id.values():
+        completed += 1
+        name = channel.get("name") or channel.get("id", "Unnamed channel")
+        analytics_id = channel.get("channel_id") or channel.get("id")
+        report_progress("channel", name)
+        try:
+            auth.refresh_session(session)
+            analytics = get_viewer_analytics(session, analytics_id,
+                                             start_date, end_date,
+                                             include_viewer_timeseries=False,
+                                             timezone_name=timezone_name)
+            document = _analytics_document("channel", channel, analytics,
+                                           start_date, end_date, exported_at,
+                                           timezone_name)
+            documents["channels"].append(document)
+            summary_rows.append(_analytics_summary_row("channel", channel,
+                                                        analytics))
+            safe_name = sanitize_name(name) or "Unnamed channel"
+            filepath = unique_export_path(output_dir / (
+                f"Channel {safe_name} [{analytics_id}].analytics.json"))
+            _write_json(filepath, document)
+            document["export_file"] = str(filepath.relative_to(output_dir))
+        except Exception as e:
+            errors.append({
+                "scope": "channel",
+                "id": analytics_id,
+                "name": name,
+                "error": str(e),
+            })
+
+    granular = {
+        "complete": not include_viewer_csv,
+        "status": "skipped",
+        "chunks_expected": 0,
+        "chunks_exported": 0,
+        "rows_exported": 0,
+        "errors": [],
+        "combined_path": None,
+        "manifest_path": None,
+        "chunk_dir": None,
+    }
+    if include_viewer_csv:
+        if not account_channel_id:
+            errors.append({
+                "scope": "viewer-csv",
+                "error": "The account did not provide an account channel ID",
+            })
+        else:
+            try:
+                auth.refresh_session(session)
+                granular = export_granular_viewer_csv(
+                    session, account_channel_id, start_date, end_date,
+                    output_dir, archive_stem, timezone_name,
+                    progress_callback=progress_callback)
+                errors.extend(granular["errors"])
+            except Exception as e:
+                errors.append({"scope": "viewer-csv", "error": str(e)})
+
+    private_ids = {
+        broadcast.get("id") for broadcast in broadcasts
+        if broadcast.get("id") and broadcast.get("is_private")
+    }
+    private_documents = [
+        document for document in documents["broadcasts"]
+        if document["resource"].get("id") in private_ids
+    ]
+    private_with_views = [
+        document for document in private_documents
+        if (document["analytics"].get("live_view_count", 0)
+            + document["analytics"].get("recorded_view_count", 0)) > 0
+    ]
+    granular_coverage = {
+        "account_channel_scope": "non-private broadcasts",
+        "private_broadcasts": len(private_ids),
+        "private_broadcasts_with_aggregate_views": len(private_with_views),
+        "private_aggregate_view_count": sum(
+            document["analytics"].get("live_view_count", 0)
+            + document["analytics"].get("recorded_view_count", 0)
+            for document in private_documents),
+        "note": (
+            "Private broadcasts remain preserved in aggregate JSON, but "
+            "BoxCast's account-channel viewer CSV does not include them."),
+    }
+
+    counts = {
+        "broadcasts_found": len(broadcasts),
+        "broadcasts_exported": len(documents["broadcasts"]),
+        "channels_found": len(channels_by_id),
+        "channels_exported": len(documents["channels"]),
+        "viewer_csv_chunks_expected": granular["chunks_expected"],
+        "viewer_csv_chunks_exported": granular["chunks_exported"],
+        "viewer_csv_rows_exported": granular["rows_exported"],
+    }
+    complete = (
+        not errors
+        and counts["broadcasts_found"] == counts["broadcasts_exported"]
+        and counts["channels_found"] == counts["channels_exported"]
+        and (not include_viewer_csv or granular["complete"])
+    )
+    status = "complete" if complete else (
+        "partial" if (documents["broadcasts"] or documents["channels"]
+                      or granular["chunks_exported"]) else "failed")
+
+    archive = {
+        "export": {
+            "format": "box-cutter-analytics-v1",
+            "status": status,
+            "exported_at": exported_at,
+            "requested_range": {
+                "start": start_date,
+                "end": end_date,
+                "timezone": timezone_name,
+            },
+            "include_viewer_timeseries": {
+                "broadcasts": True,
+                "channels": False,
+            },
+            "selection": {
+                "broadcast_ids": (
+                    list(broadcast_ids) if broadcast_ids is not None else None),
+                "channel_ids": (
+                    list(channel_ids) if channel_ids is not None else None),
+                "include_channels": include_channels,
+                "include_viewer_csv": include_viewer_csv,
+            },
+        },
+        "inventory": counts,
+        "granular_viewer_csv": {
+            "status": granular["status"],
+            "coverage": granular_coverage,
+            "manifest_file": (
+                str(granular["manifest_path"].relative_to(output_dir))
+                if granular["manifest_path"] else None),
+            "combined_file": (
+                str(granular["combined_path"].relative_to(output_dir))
+                if granular["combined_path"] else None),
+        },
+        "broadcast_analytics": documents["broadcasts"],
+        "channel_analytics": documents["channels"],
+        "errors": errors,
+    }
+    _write_json(archive_path, archive)
+    _write_analytics_summary_csv(summary_path, summary_rows)
+
+    return {
+        **counts,
+        "complete": complete,
+        "status": status,
+        "errors": errors,
+        "archive_path": archive_path,
+        "summary_path": summary_path,
+        "viewer_csv_path": granular["combined_path"],
+        "viewer_csv_manifest_path": granular["manifest_path"],
+        "viewer_csv_chunk_dir": granular["chunk_dir"],
+    }
+
+
+def cmd_analytics(args, auth, config):
+    """CLI entry point for a complete analytics export."""
+    start = args.start or ANALYTICS_START_DATE
+    end = args.end or str(date.today())
+    output_dir = Path(args.output or config.get("output_dir", "./downloads"))
+
+    log(f"\nExporting analytics from {start} to {end}...")
+    result = export_analytics(auth, config, start, end, output_dir,
+        progress_callback=lambda scope, done, total, label:
+            log(f"  [{done}/{total}] {scope.title()}: {label}"))
+
+    if result["complete"]:
+        log(f"\nAnalytics export COMPLETE")
+    else:
+        log(f"\nAnalytics export INCOMPLETE — do not delete BoxCast data")
+    log(f"  Broadcasts: {result['broadcasts_exported']}/{result['broadcasts_found']}")
+    log(f"  Channels:   {result['channels_exported']}/{result['channels_found']}")
+    log(f"  Viewer CSV: {result['viewer_csv_chunks_exported']}/"
+        f"{result['viewer_csv_chunks_expected']} chunks, "
+        f"{result['viewer_csv_rows_exported']} rows")
+    log(f"  Full JSON:  {result['archive_path'].resolve()}")
+    log(f"  Summary CSV:{result['summary_path'].resolve()}")
+    if result["viewer_csv_path"]:
+        log(f"  Viewer rows:{result['viewer_csv_path'].resolve()}")
+    if result["errors"]:
+        log(f"  Failed:     {len(result['errors'])} (recorded in the JSON archive)")
+    return result
+
+
 def mp4_is_valid(filepath):
     """Check if an MP4 file has a valid moov atom (not truncated).
     A fully-written MP4 contains a 'moov' box. If the download was
@@ -1276,9 +2026,28 @@ def resolve_api_key(args):
     return key
 
 
+def redacted_cli_args(argv):
+    """Return CLI arguments safe to write to boxcast.log."""
+    result = []
+    hide_next = False
+    for arg in argv:
+        if hide_next:
+            result.append("[REDACTED]")
+            hide_next = False
+        elif arg == "--api-key":
+            result.append(arg)
+            hide_next = True
+        elif arg.startswith("--api-key="):
+            result.append("--api-key=[REDACTED]")
+        else:
+            result.append(arg)
+    return result
+
+
 def main():
     setup_logging()
-    logger.info(f"--- boxcast.py {__version__} | {' '.join(sys.argv[1:])} ---")
+    safe_args = " ".join(redacted_cli_args(sys.argv[1:]))
+    logger.info(f"--- boxcast.py {__version__} | {safe_args} ---")
 
     parser = argparse.ArgumentParser(
         description="Box Cutter - download archived broadcasts as MP4",
@@ -1344,6 +2113,20 @@ def main():
     p_det.add_argument("--output", default=None,
                         help="Directory to save CSV (default: script directory)")
 
+    # -- analytics --
+    p_analytics = sub.add_parser(
+        "analytics",
+        help="Export complete broadcast and channel viewer analytics",
+    )
+    p_analytics.add_argument("--start", default=ANALYTICS_START_DATE,
+                             help=f"Start date YYYY-MM-DD (default: {ANALYTICS_START_DATE})")
+    p_analytics.add_argument("--end", default=str(date.today()),
+                             help="End date YYYY-MM-DD (default: today)")
+    p_analytics.add_argument(
+        "--output", default=None,
+        help="Directory to save analytics (default: configured MP4 output directory)",
+    )
+
     # -- delete --
     p_del = sub.add_parser("delete",
                            help="Delete broadcasts from BoxCast (requires confirmation)")
@@ -1382,7 +2165,7 @@ def main():
     auth = BoxCastAuth.from_api_key(api_key)
     try:
         auth.get_token()
-    except requests.HTTPError as e:
+    except requests.exceptions.RequestException as e:
         log(f"Authentication failed: {e}")
         log("Run 'python boxcast.py setup' to reconfigure credentials.")
         sys.exit(1)
@@ -1398,6 +2181,10 @@ def main():
         cmd_verify(args, auth, config)
     elif args.command == "details":
         cmd_details(args, auth, config)
+    elif args.command == "analytics":
+        result = cmd_analytics(args, auth, config)
+        if not result["complete"]:
+            sys.exit(2)
     elif args.command == "delete":
         cmd_delete(args, auth, config)
 

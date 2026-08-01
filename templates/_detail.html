@@ -1,0 +1,34 @@
+<div class="drawer-head">
+  <button class="drawer-close" id="drawer-close" aria-label="Close">×</button>
+  <p class="eyebrow">{{ b.venue }} &middot; {{ b.day }} {{ b.date }}</p>
+  <h3>{{ b.name }}</h3>
+</div>
+
+{% if b.poster %}
+<div class="drawer-thumb">
+  <img src="{{ b.poster }}" alt="" onerror="this.parentElement.remove()">
+</div>
+{% endif %}
+
+{% if b.is_special %}
+<p class="flagline">Flagged as a special event &mdash; excluded from bulk delete by default.</p>
+{% endif %}
+
+<dl class="facts">
+  {% if b.description and b.description != b.name %}
+  <dt>Description</dt><dd>{{ b.description }}</dd>
+  {% endif %}
+  <dt>Duration</dt><dd>{{ b.duration or '—' }}</dd>
+  <dt>Total views</dt><dd>{{ b.total_views if b.total_views is not none else '—' }}</dd>
+  <dt>Peak viewers</dt><dd>{{ b.peak_views if b.peak_views is not none else '—' }}</dd>
+  <dt>Minutes viewed</dt><dd>{{ b.minutes_viewed if b.minutes_viewed is not none else '—' }}</dd>
+  <dt>Recording</dt><dd>{{ b.recording_status or '—' }}</dd>
+  <dt>Starts</dt><dd>{{ b.starts_at or '—' }}</dd>
+  <dt>ID</dt><dd><code>{{ b.id }}</code></dd>
+</dl>
+
+{% if b.viewer_url %}
+<p class="drawer-actions">
+  <a href="{{ b.viewer_url }}" target="_blank" rel="noopener">Open on BoxCast &nearr;</a>
+</p>
+{% endif %}
